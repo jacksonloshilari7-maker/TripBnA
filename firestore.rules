@@ -147,6 +147,7 @@ service cloud.firestore {
       allow read: if isAuthenticated() && (
         resource.data.userId == request.auth.uid ||
         resource.data.providerId == request.auth.uid ||
+        (request.auth.token.email != null && resource.data.providerEmail != null && request.auth.token.email.lower() == resource.data.providerEmail.lower()) ||
         isAdmin()
       );
       // Customers can create their bookings
@@ -155,6 +156,7 @@ service cloud.firestore {
       allow update: if isAuthenticated() && (
         isAdmin() ||
         resource.data.providerId == request.auth.uid ||
+        (request.auth.token.email != null && resource.data.providerEmail != null && request.auth.token.email.lower() == resource.data.providerEmail.lower()) ||
         resource.data.userId == request.auth.uid
       );
       allow delete: if isAuthenticated() && (resource.data.userId == request.auth.uid || isAdmin());
@@ -168,9 +170,11 @@ service cloud.firestore {
 
     function isServiceProvider(serviceData) {
       return isAuthenticated() && (
-        request.auth.uid == serviceData.providerId ||
-        request.auth.uid == serviceData.ownerId ||
-        (request.auth.token.email != null && serviceData.providerEmail != null && request.auth.token.email.lower() == serviceData.providerEmail.lower())
+        ('providerId' in serviceData && serviceData.providerId == request.auth.uid) ||
+        ('ownerId' in serviceData && serviceData.ownerId == request.auth.uid) ||
+        ('userId' in serviceData && serviceData.userId == request.auth.uid) ||
+        (request.auth.token.email != null && 'providerEmail' in serviceData && serviceData.providerEmail != null && request.auth.token.email.lower() == serviceData.providerEmail.lower()) ||
+        (request.auth.token.email != null && 'ownerEmail' in serviceData && serviceData.ownerEmail != null && request.auth.token.email.lower() == serviceData.ownerEmail.lower())
       );
     }
 

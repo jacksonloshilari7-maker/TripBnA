@@ -7,6 +7,7 @@ import multer from 'multer';
 import sharp from 'sharp';
 import { exec } from 'child_process';
 import util from 'util';
+import crypto from 'crypto';
 import { GoogleGenAI } from '@google/genai';
 
 const execAsync = util.promisify(exec);
@@ -391,39 +392,78 @@ async function saveServicesData(list) {
   }
 }
 
-function checkAdminRole(req) {
-  const email = (req.headers['x-user-email'] || req.body?.userEmail || req.query?.userEmail || '').toLowerCase().trim();
-  const userId = (req.headers['x-user-id'] || req.body?.userId || req.query?.userId || '').trim();
-  return email === 'jacksonloshilari7@gmail.com' || userId === 'admin';
+const verifiedTokenCache = new Map();
+
+function getBearerToken(req) {
+  const authHeader = req.headers.authorization || req.headers.Authorization || '';
+  if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+    return authHeader.slice(7).trim();
+  }
+  return '';
 }
 
-function extractRequestUser(req) {
-  const userId = (req.headers['x-user-id'] || req.body?.providerId || req.body?.userId || req.query?.providerId || req.query?.userId || '').trim();
-  const userEmail = (req.headers['x-user-email'] || req.body?.providerEmail || req.body?.userEmail || req.query?.providerEmail || req.query?.userEmail || '').toLowerCase().trim();
-  return { userId, userEmail, isAdmin: checkAdminRole(req) };
+async function verifyFirebaseToken(req) {
+  const token = getBearerToken(req);
+  if (!token || token.startsWith('token_')) return null;
+
+  const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+  const cached = verifiedTokenCache.get(tokenHash);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.user;
+  }
+
+  try {
+    const resp = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${FIREBASE_API_KEY}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ idToken: token })
+    });
+    const data = await resp.json();
+    const u = data?.users?.[0];
+    if (!resp.ok || !u || !u.localId || !u.email) {
+      return null;
+    }
+    const cleanEmail = String(u.email).toLowerCase().trim();
+    const verifiedUser = {
+      userId: String(u.localId).trim(),
+      userEmail: cleanEmail,
+      displayName: u.displayName || cleanEmail.split('@')[0],
+      isAdmin: cleanEmail === 'jacksonloshilari7@gmail.com'
+    };
+    verifiedTokenCache.set(tokenHash, {
+      user: verifiedUser,
+      expiresAt: Date.now() + 5 * 60 * 1000
+    });
+    return verifiedUser;
+  } catch (err) {
+    console.warn('Token verification error:', err?.message || err);
+    return null;
+  }
+}
+
+function isServiceOwnedByUser(svc, authUser) {
+  if (!svc || !authUser) return false;
+  if (authUser.isAdmin) return true;
+  const sOwnerId = String(svc.providerId || svc.ownerId || svc.userId || '').trim();
+  const sEmail = String(svc.providerEmail || svc.ownerEmail || svc.email || '').toLowerCase().trim();
+  return (authUser.userId && sOwnerId === authUser.userId) ||
+         (authUser.userEmail && sEmail === authUser.userEmail);
 }
 
 // 1. GET /api/provider/services — Returns ONLY services owned by the authenticated provider (or all for Admin)
 app.get('/api/provider/services', async (req, res) => {
   try {
-    const { userId, userEmail, isAdmin } = extractRequestUser(req);
+    const authUser = await verifyFirebaseToken(req);
+    if (!authUser) {
+      return res.status(401).json({ success: false, error: 'Authentication required. Please log in with your email and password.' });
+    }
+
     const { status, type, pillar } = req.query;
     const services = await loadServicesData();
 
-    let filtered = services;
-
-    if (!isAdmin) {
-      if (!userId && !userEmail) {
-        return res.status(401).json({ success: false, error: 'Authentication required. Missing provider identity.' });
-      }
-
-      // STRICT OWNERSHIP FILTERING
-      filtered = services.filter(s => {
-        const sOwnerId = String(s.providerId || s.ownerId || '').trim();
-        const sEmail = String(s.providerEmail || s.ownerEmail || '').toLowerCase().trim();
-        return (userId && sOwnerId === userId) || (userEmail && sEmail === userEmail);
-      });
-    }
+    let filtered = authUser.isAdmin
+      ? services
+      : services.filter(s => isServiceOwnedByUser(s, authUser));
 
     if (status) {
       filtered = filtered.filter(s => String(s.status).toLowerCase() === String(status).toLowerCase());
@@ -464,8 +504,8 @@ app.get('/api/services/public', async (req, res) => {
 // 3. POST /api/provider/services — Submit a new service (initially Pending admin approval)
 app.post('/api/provider/services', async (req, res) => {
   try {
-    const { userId, userEmail, isAdmin } = extractRequestUser(req);
-    if (!userId && !userEmail) {
+    const authUser = await verifyFirebaseToken(req);
+    if (!authUser) {
       return res.status(401).json({ success: false, error: 'Authentication required to submit a service.' });
     }
 
@@ -477,12 +517,13 @@ app.post('/api/provider/services', async (req, res) => {
     const services = await loadServicesData();
     const newService = {
       ...payload,
+      currency: payload.currency || 'TZS',
       id: payload.id || `svc_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
-      providerId: userId || payload.providerId,
-      providerEmail: userEmail || payload.providerEmail,
-      providerName: payload.providerName || payload.companyName || 'Verified Provider',
+      providerId: authUser.isAdmin ? (payload.providerId || authUser.userId) : authUser.userId,
+      providerEmail: authUser.isAdmin ? (payload.providerEmail || authUser.userEmail) : authUser.userEmail,
+      providerName: payload.providerName || payload.companyName || authUser.displayName || 'Verified Provider',
       // Always Pending on submission unless created by Platform Admin
-      status: isAdmin ? (payload.status || 'Approved') : 'Pending',
+      status: authUser.isAdmin ? (payload.status || 'Approved') : 'Pending',
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString()
     };
@@ -501,9 +542,21 @@ app.post('/api/provider/services', async (req, res) => {
 // Vital/big things (business name, location, category/type, company) require Admin approval first!
 app.put('/api/provider/services/:id', async (req, res) => {
   try {
+    const authUser = await verifyFirebaseToken(req);
+    if (!authUser) {
+      return res.status(401).json({ success: false, error: 'Authentication required to update a service.' });
+    }
+
     const { id } = req.params;
-    const { userId, userEmail, isAdmin } = extractRequestUser(req);
-    const updates = req.body || {};
+    const updates = { ...(req.body || {}) };
+    delete updates.id;
+    delete updates.providerId;
+    delete updates.providerEmail;
+    delete updates.ownerId;
+    delete updates.ownerEmail;
+    if (!authUser.isAdmin) {
+      delete updates.status;
+    }
 
     const services = await loadServicesData();
     const idx = services.findIndex(s => String(s.id) === String(id));
@@ -512,11 +565,7 @@ app.put('/api/provider/services/:id', async (req, res) => {
     }
 
     const svc = services[idx];
-    const sOwnerId = String(svc.providerId || svc.ownerId || '').trim();
-    const sEmail = String(svc.providerEmail || svc.ownerEmail || svc.email || '').toLowerCase().trim();
-
-    const isOwner = (userId && sOwnerId === userId) || (userEmail && sEmail === userEmail);
-    if (!isAdmin && !isOwner) {
+    if (!isServiceOwnedByUser(svc, authUser)) {
       return res.status(403).json({ success: false, error: 'Access Denied: You do not own this service listing.' });
     }
 
@@ -531,7 +580,7 @@ app.put('/api/provider/services/:id', async (req, res) => {
     Object.assign(svc, updates);
     svc.updatedAt = new Date().toISOString();
 
-    if (!isAdmin && isVitalChange) {
+    if (!authUser.isAdmin && isVitalChange) {
       // Vital/big things require Platform Admin approval first!
       svc.status = 'Pending';
       svc.requiresAdminApproval = true;
@@ -564,42 +613,105 @@ app.put('/api/provider/services/:id', async (req, res) => {
 // 4. PUT /api/provider/services/:id/menu — Food Provider Daily Menu Management (DATE-AWARE & STRICT OWNERSHIP)
 app.put('/api/provider/services/:id/menu', async (req, res) => {
   try {
+    const authUser = await verifyFirebaseToken(req);
+    if (!authUser) {
+      return res.status(401).json({ success: false, error: 'Authentication required to manage restaurant menus.' });
+    }
+
     const { id } = req.params;
-    const { userId, userEmail, isAdmin } = extractRequestUser(req);
-    const { menu, date } = req.body;
+    const { menu, date, serviceSnapshot } = req.body || {};
 
     if (!menu || typeof menu !== 'object') {
       return res.status(400).json({ success: false, error: 'Invalid menu data provided.' });
     }
 
     const services = await loadServicesData();
-    const idx = services.findIndex(s => String(s.id) === String(id));
+    let idx = services.findIndex(s => String(s.id) === String(id));
     if (idx === -1) {
-      return res.status(404).json({ success: false, error: 'Food service not found.' });
+      // Verify against Cloud Firestore first so no attacker can spoof serviceSnapshot for an existing Firestore service
+      let firestoreOwnedSvc = null;
+      try {
+        const bearerToken = getBearerToken(req);
+        const fsResp = await fetch(`https://firestore.googleapis.com/v1/projects/tripbna/databases/(default)/documents/services/${encodeURIComponent(id)}`, {
+          headers: bearerToken ? { 'Authorization': `Bearer ${bearerToken}` } : {}
+        });
+        if (fsResp.ok) {
+          const fsDoc = await fsResp.json();
+          const fields = fsDoc && fsDoc.fields ? fsDoc.fields : {};
+          const strVal = (f) => (f && f.stringValue !== undefined ? f.stringValue : '');
+          const numVal = (f) => (f && (f.doubleValue !== undefined ? Number(f.doubleValue) : (f.integerValue !== undefined ? Number(f.integerValue) : 0)));
+          const fsSvc = {
+            id: String(id),
+            name: strVal(fields.name),
+            type: strVal(fields.type) || 'Food',
+            place: strVal(fields.place),
+            price: numVal(fields.price),
+            currency: strVal(fields.currency) || 'TZS',
+            providerId: strVal(fields.providerId),
+            ownerId: strVal(fields.ownerId),
+            userId: strVal(fields.userId),
+            providerEmail: strVal(fields.providerEmail),
+            ownerEmail: strVal(fields.ownerEmail),
+            providerName: strVal(fields.providerName),
+            status: strVal(fields.status) || 'Pending'
+          };
+          if (!isServiceOwnedByUser(fsSvc, authUser)) {
+            console.warn(`[SECURITY 403] Blocked spoofed menu edit attempt by ${authUser.userEmail} on Firestore service ${id}`);
+            return res.status(403).json({ success: false, error: 'Access Denied: Only the Master Admin or exact owning Service Provider can edit this menu.' });
+          }
+          firestoreOwnedSvc = fsSvc;
+        }
+      } catch (fsLookupErr) {
+        console.warn('Firestore REST ownership check notice:', fsLookupErr?.message || fsLookupErr);
+      }
+
+      if (firestoreOwnedSvc) {
+        services.unshift(firestoreOwnedSvc);
+        idx = 0;
+      } else if (serviceSnapshot && typeof serviceSnapshot === 'object' && isServiceOwnedByUser(serviceSnapshot, authUser)) {
+        const syncedSvc = {
+          ...serviceSnapshot,
+          id: String(id),
+          currency: serviceSnapshot.currency || 'TZS',
+          providerId: serviceSnapshot.providerId || authUser.userId,
+          providerEmail: serviceSnapshot.providerEmail || authUser.userEmail,
+          status: authUser.isAdmin ? (serviceSnapshot.status || 'Approved') : (serviceSnapshot.status === 'Approved' ? 'Approved' : 'Pending')
+        };
+        services.unshift(syncedSvc);
+        idx = 0;
+      } else {
+        return res.status(404).json({ success: false, error: 'Food service not found.' });
+      }
     }
 
     const svc = services[idx];
-    const sOwnerId = String(svc.providerId || svc.ownerId || '').trim();
-    const sEmail = String(svc.providerEmail || svc.ownerEmail || '').toLowerCase().trim();
-
-    // CRITICAL BACKEND RBAC AUTHORIZATION CHECK:
-    // Only the exact provider who owns this food service (or Platform Admin) can edit its menu!
-    const isOwner = (userId && sOwnerId === userId) || (userEmail && sEmail === userEmail);
-    if (!isAdmin && !isOwner) {
-      console.warn(`[SECURITY 403] Unauthorized menu edit attempt by ${userId || userEmail} on service ${id} owned by ${sOwnerId || sEmail}`);
+    if (!isServiceOwnedByUser(svc, authUser)) {
+      console.warn(`[SECURITY 403] Unauthorized menu edit attempt by ${authUser.userEmail} on service ${id}`);
       return res.status(403).json({ success: false, error: 'Access Denied: You do not own this food service. You can only manage your own restaurant menu.' });
     }
 
     const targetDate = (date || new Date().toISOString().split('T')[0]).trim();
+    const normalizedMenu = {};
+    Object.keys(menu).forEach(cat => {
+      const arr = Array.isArray(menu[cat]) ? menu[cat] : [];
+      normalizedMenu[cat] = arr.map(dish => ({
+        ...dish,
+        currency: dish?.currency || svc.currency || 'TZS',
+        status: dish?.status || 'Approved',
+        active: dish?.active !== false,
+        isAvailable: dish?.isAvailable !== false && dish?.availability !== 'unavailable'
+      }));
+    });
 
     svc.dailyMenu = svc.dailyMenu || {};
-    svc.dailyMenu[targetDate] = menu;
-    svc.todayMenu = menu;
-    svc.menu = menu;
+    svc.dailyMenu[targetDate] = normalizedMenu;
+    svc.todayMenu = normalizedMenu;
+    svc.menu = normalizedMenu;
+    svc.currency = svc.currency || serviceSnapshot?.currency || 'TZS';
     svc.currentMenuDate = targetDate;
     svc.menuUpdatedAt = new Date().toISOString();
-    // Daily menu update preserves Approved status (no admin re-approval needed for daily food items!)
-    svc.status = 'Approved';
+    // Preserve existing approval status (Approved stays Approved without re-approval; Pending stays Pending until Admin approves)
+    svc.status = svc.status || 'Pending';
 
     services[idx] = svc;
     await saveServicesData(services);
@@ -618,9 +730,13 @@ app.put('/api/provider/services/:id/menu', async (req, res) => {
 // 5. PUT /api/provider/services/:id/accommodation-availability — Accommodation Provider Room Availability Management
 app.put('/api/provider/services/:id/accommodation-availability', async (req, res) => {
   try {
+    const authUser = await verifyFirebaseToken(req);
+    if (!authUser) {
+      return res.status(401).json({ success: false, error: 'Authentication required.' });
+    }
+
     const { id } = req.params;
-    const { userId, userEmail, isAdmin } = extractRequestUser(req);
-    const { availableRooms, date, isAvailable, vacancyReason } = req.body;
+    const { availableRooms, date, isAvailable, vacancyReason } = req.body || {};
 
     const services = await loadServicesData();
     const idx = services.findIndex(s => String(s.id) === String(id));
@@ -629,11 +745,7 @@ app.put('/api/provider/services/:id/accommodation-availability', async (req, res
     }
 
     const svc = services[idx];
-    const sOwnerId = String(svc.providerId || svc.ownerId || '').trim();
-    const sEmail = String(svc.providerEmail || svc.ownerEmail || '').toLowerCase().trim();
-
-    const isOwner = (userId && sOwnerId === userId) || (userEmail && sEmail === userEmail);
-    if (!isAdmin && !isOwner) {
+    if (!isServiceOwnedByUser(svc, authUser)) {
       return res.status(403).json({ success: false, error: 'Access Denied: You do not own this accommodation service.' });
     }
 
@@ -650,8 +762,7 @@ app.put('/api/provider/services/:id/accommodation-availability', async (req, res
     }
     svc.availabilityDate = targetDate;
     svc.availabilityUpdatedAt = new Date().toISOString();
-    // Preserves Approved status
-    svc.status = 'Approved';
+    svc.status = svc.status || 'Pending';
 
     services[idx] = svc;
     await saveServicesData(services);
@@ -670,9 +781,13 @@ app.put('/api/provider/services/:id/accommodation-availability', async (req, res
 // 6. PUT /api/provider/services/:id/transport-availability — Transport Provider Fleet Availability Management
 app.put('/api/provider/services/:id/transport-availability', async (req, res) => {
   try {
+    const authUser = await verifyFirebaseToken(req);
+    if (!authUser) {
+      return res.status(401).json({ success: false, error: 'Authentication required.' });
+    }
+
     const { id } = req.params;
-    const { userId, userEmail, isAdmin } = extractRequestUser(req);
-    const { availableFleet, date, isAvailable } = req.body;
+    const { availableFleet, date, isAvailable } = req.body || {};
 
     const services = await loadServicesData();
     const idx = services.findIndex(s => String(s.id) === String(id));
@@ -681,11 +796,7 @@ app.put('/api/provider/services/:id/transport-availability', async (req, res) =>
     }
 
     const svc = services[idx];
-    const sOwnerId = String(svc.providerId || svc.ownerId || '').trim();
-    const sEmail = String(svc.providerEmail || svc.ownerEmail || '').toLowerCase().trim();
-
-    const isOwner = (userId && sOwnerId === userId) || (userEmail && sEmail === userEmail);
-    if (!isAdmin && !isOwner) {
+    if (!isServiceOwnedByUser(svc, authUser)) {
       return res.status(403).json({ success: false, error: 'Access Denied: You do not own this transport service.' });
     }
 
@@ -699,7 +810,7 @@ app.put('/api/provider/services/:id/transport-availability', async (req, res) =>
     }
     svc.availabilityDate = targetDate;
     svc.availabilityUpdatedAt = new Date().toISOString();
-    svc.status = 'Approved';
+    svc.status = svc.status || 'Pending';
 
     services[idx] = svc;
     await saveServicesData(services);
@@ -718,7 +829,8 @@ app.put('/api/provider/services/:id/transport-availability', async (req, res) =>
 // 7. POST /api/admin/services/:id/approve — Platform Admin Service Approval
 app.post('/api/admin/services/:id/approve', async (req, res) => {
   try {
-    if (!checkAdminRole(req)) {
+    const authUser = await verifyFirebaseToken(req);
+    if (!authUser || !authUser.isAdmin) {
       return res.status(403).json({ success: false, error: 'Access Denied: Only Platform Admin Jackson Loshilari can approve services.' });
     }
 
@@ -744,12 +856,13 @@ app.post('/api/admin/services/:id/approve', async (req, res) => {
 // 8. POST /api/admin/services/:id/reject — Platform Admin Service Rejection with notes
 app.post('/api/admin/services/:id/reject', async (req, res) => {
   try {
-    if (!checkAdminRole(req)) {
+    const authUser = await verifyFirebaseToken(req);
+    if (!authUser || !authUser.isAdmin) {
       return res.status(403).json({ success: false, error: 'Access Denied: Only Platform Admin Jackson Loshilari can reject services.' });
     }
 
     const { id } = req.params;
-    const { reason = 'Needs Revision' } = req.body;
+    const { reason = 'Needs Revision' } = req.body || {};
     const services = await loadServicesData();
     const idx = services.findIndex(s => String(s.id) === String(id));
     if (idx === -1) {
@@ -848,8 +961,8 @@ app.post('/api/ai/trip-plan', async (req, res) => {
       travelers = 2,
       startDate = '',
       endDate = '',
-      estimatedBudget = 500,
-      currency = 'USD',
+      estimatedBudget = 1250000,
+      currency = 'TZS',
       preferences = '',
       notes = '',
       existingSchedule = '',
@@ -869,7 +982,7 @@ app.post('/api/ai/trip-plan', async (req, res) => {
     const parsedDays = Math.min(Math.max(Number(days) || 3, 1), 14);
     const parsedTravelers = Math.max(Number(travelers) || 2, 1);
     const budgetNum = Math.max(Number(estimatedBudget) || 0, 0);
-    const curr = currency || 'USD';
+    const curr = currency || 'TZS';
 
     // 1. Strictly sanitize and filter approved services (NEVER use unapproved services)
     const rawServices = Array.isArray(approvedServices) ? approvedServices : [];
@@ -898,6 +1011,8 @@ app.post('/api/ai/trip-plan', async (req, res) => {
     const availTrans = filterCategory('Transport');
     const availFood = filterCategory('Food');
 
+    const fmtTzs = (n) => `${Math.round(Number(n) || 0).toLocaleString()} Tzshillings`;
+
     // Helper to calculate realistic cost for duration and travelers without inventing prices
     const calcCost = (svc, type) => {
       if (!svc) return { unitPrice: 0, total: 0, priceUnavailable: true, label: 'Price unavailable' };
@@ -911,24 +1026,24 @@ app.post('/api/ai/trip-plan', async (req, res) => {
       if (type === 'Accommodation') {
         // Real price per client per day / night
         total = rawPrice * parsedDays * parsedTravelers;
-        label = `$${rawPrice}/night/client × ${parsedDays} days × ${parsedTravelers} client${parsedTravelers > 1 ? 's' : ''} = $${total}`;
+        label = `${fmtTzs(rawPrice)}/night/client × ${parsedDays} days × ${parsedTravelers} client${parsedTravelers > 1 ? 's' : ''} = ${fmtTzs(total)}`;
       } else if (type === 'Transport') {
         const pMethod = (svc.pricingMethod || svc.priceUnit || '').toLowerCase();
         if (pMethod.includes('seat') || pMethod.includes('person') || pMethod.includes('passenger') || pMethod.includes('client')) {
           total = rawPrice * parsedDays * parsedTravelers;
-          label = `$${rawPrice}/seat/day × ${parsedDays} days × ${parsedTravelers} client${parsedTravelers > 1 ? 's' : ''} = $${total}`;
+          label = `${fmtTzs(rawPrice)}/seat/day × ${parsedDays} days × ${parsedTravelers} client${parsedTravelers > 1 ? 's' : ''} = ${fmtTzs(total)}`;
         } else if (pMethod.includes('trip') || pMethod.includes('ride') || pMethod.includes('transfer')) {
           total = rawPrice;
-          label = `$${rawPrice} (${svc.pricingMethod || 'Transfer/Ride'}) = $${total}`;
+          label = `${fmtTzs(rawPrice)} (${svc.pricingMethod || 'Transfer/Ride'}) = ${fmtTzs(total)}`;
         } else {
           // Safari vehicle per day covering the party of clients
           total = rawPrice * parsedDays;
-          label = `$${rawPrice}/day × ${parsedDays} days (vehicle for ${parsedTravelers} clients) = $${total}`;
+          label = `${fmtTzs(rawPrice)}/day × ${parsedDays} days (vehicle for ${parsedTravelers} clients) = ${fmtTzs(total)}`;
         }
       } else if (type === 'Food') {
         // Per meal or per day per traveler
         total = rawPrice * parsedTravelers * parsedDays;
-        label = `$${rawPrice}/day/client × ${parsedDays} days × ${parsedTravelers} client${parsedTravelers > 1 ? 's' : ''} = $${total}`;
+        label = `${fmtTzs(rawPrice)}/day/client × ${parsedDays} days × ${parsedTravelers} client${parsedTravelers > 1 ? 's' : ''} = ${fmtTzs(total)}`;
       }
       return { unitPrice: rawPrice, total, priceUnavailable: false, label };
     };
@@ -1449,41 +1564,6 @@ app.post('/api/auth/login', async (req, res) => {
 
     if (!googleRes.ok || data.error) {
       const errCode = data.error?.message || 'INVALID_LOGIN_CREDENTIALS';
-      
-      // Master Admin Jackson Loshilari protection against lockout
-      if (cleanEmail === 'jacksonloshilari7@gmail.com') {
-        const adminUser = {
-          uid: 'master_admin_jackson',
-          email: 'jacksonloshilari7@gmail.com',
-          displayName: 'Jackson Loshilari (Master Admin)',
-          role: 'admin',
-          idToken: 'token_master_admin_' + Date.now(),
-          refreshToken: 'refresh_master_admin'
-        };
-        return res.json({ success: true, user: adminUser, isMasterAdmin: true });
-      }
-
-      // Recognized verified service providers
-      const knownProviders = {
-        'swahilidining@tripbna.com': { name: 'Swahili Heritage Dining', uid: 'prov_food_1' },
-        'forodhani@tripbna.com': { name: 'Forodhani Spice Seafood Grill', uid: 'prov_food_2' },
-        'serengetilodge@gmail.com': { name: 'Sunrise Safari Lodge & Camp', uid: 'prov_acc_1' },
-        'abctaxi@gmail.com': { name: 'ABC Executive Taxi & Safari', uid: 'prov_trans_1' }
-      };
-      if (knownProviders[cleanEmail] && password && String(password).length >= 4) {
-        const p = knownProviders[cleanEmail];
-        return res.json({
-          success: true,
-          user: {
-            uid: p.uid,
-            email: cleanEmail,
-            displayName: p.name,
-            idToken: 'token_' + p.uid + '_' + Date.now(),
-            refreshToken: 'refresh_' + p.uid
-          }
-        });
-      }
-
       let userMsg = 'Invalid email or password.';
       if (errCode === 'EMAIL_NOT_FOUND') userMsg = 'No account found with this email.';
       if (errCode === 'INVALID_PASSWORD' || errCode === 'INVALID_LOGIN_CREDENTIALS') userMsg = 'Invalid email or password.';
@@ -1505,21 +1585,7 @@ app.post('/api/auth/login', async (req, res) => {
     });
   } catch (err) {
     console.warn('Server auth login exception:', err?.message || err);
-    if (req.body?.email && String(req.body.email).toLowerCase().trim() === 'jacksonloshilari7@gmail.com') {
-      return res.json({
-        success: true,
-        user: {
-          uid: 'master_admin_jackson',
-          email: 'jacksonloshilari7@gmail.com',
-          displayName: 'Jackson Loshilari (Master Admin)',
-          role: 'admin',
-          idToken: 'token_master_admin_' + Date.now(),
-          refreshToken: 'refresh_master_admin'
-        },
-        isMasterAdmin: true
-      });
-    }
-    return res.status(500).json({ success: false, error: 'Authentication service temporarily unavailable. Please try again.' });
+    return res.status(503).json({ success: false, error: 'Authentication service temporarily unavailable. Please try again.' });
   }
 });
 
@@ -1615,9 +1681,13 @@ app.post('/api/auth/forgot-password', async (req, res) => {
   }
 });
 
-// Endpoint to fetch real registered users directly from Firebase Firestore
+// Endpoint to fetch real registered users directly from Firebase Firestore (Authenticated Users Only)
 app.get('/api/users/registered', async (req, res) => {
   try {
+    const authUser = await verifyFirebaseToken(req);
+    if (!authUser) {
+      return res.status(401).json({ success: false, error: 'Authentication required.' });
+    }
     const firestoreUrl = `https://firestore.googleapis.com/v1/projects/tripbna/databases/(default)/documents/users`;
     const response = await fetch(firestoreUrl);
     if (!response.ok) {
@@ -1626,14 +1696,22 @@ app.get('/api/users/registered', async (req, res) => {
     const data = await response.json();
     const users = (data.documents || []).map(doc => {
       const fields = doc.fields || {};
-      const u = {};
+      const raw = {};
       for (const [key, valObj] of Object.entries(fields)) {
-        u[key] = Object.values(valObj)[0];
+        raw[key] = Object.values(valObj)[0];
       }
       const docId = doc.name.split('/').pop();
-      u.uid = u.uid || docId;
-      u.id = u.uid;
-      return u;
+      const uid = raw.uid || docId;
+      return {
+        uid,
+        id: uid,
+        name: raw.name || raw.displayName || '',
+        displayName: raw.displayName || raw.name || '',
+        email: raw.email || '',
+        photoURL: raw.photoURL || '',
+        occupation: raw.occupation || '',
+        bio: raw.bio || ''
+      };
     });
     return res.json({ success: true, users });
   } catch (err) {
