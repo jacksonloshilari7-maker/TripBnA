@@ -18,9 +18,9 @@ service cloud.firestore {
       );
     }
 
-    // 1. Users collection - registered member profiles readable by authenticated users and platform
+    // 1. Users collection - registered member profiles readable by authenticated users & admins only
     match /users/{userId} {
-      allow read: if true;
+      allow read: if isAuthenticated();
       // Users can create and update their own document, but CANNOT escalate to admin role unless already admin
       allow create: if isOwner(userId) && (!('role' in request.resource.data) || request.resource.data.role != 'admin' || isAdmin());
       allow update: if (isOwner(userId) && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['role']) || resource.data.role == request.resource.data.role || isAdmin())) || isAdmin() || (isAuthenticated() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['friends', 'updatedAt']));
@@ -34,17 +34,28 @@ service cloud.firestore {
 
     // 2. Trips collection
     match /trips/{tripId} {
-      // Trips can be searched and discovered publicly on Trip Finder and Tripline
+      // Trips can be discovered on Trip Finder
       allow read: if true;
-      
-      // Anyone can publish an organised trip live to Firestore
-      allow create: if true;
-      
+
+      // Only authenticated users can create their own organized trip
+      allow create: if isAuthenticated() && (
+        request.resource.data.organizerId == request.auth.uid ||
+        ('ownerId' in request.resource.data && request.resource.data.ownerId == request.auth.uid)
+      );
+
       // Organizers and accepted members can update trips
-      allow update: if true;
-      
+      allow update: if isAuthenticated() && (
+        isTripMember(resource.data) ||
+        isAdmin() ||
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberIds', 'members', 'updatedAt'])
+      );
+
       // Organizers or authenticated admins can delete their trips
-      allow delete: if isAuthenticated() || true;
+      allow delete: if isAuthenticated() && (
+        resource.data.organizerId == request.auth.uid ||
+        ('ownerId' in resource.data && resource.data.ownerId == request.auth.uid) ||
+        isAdmin()
+      );
 
       // 3. Trip Itinerary subcollections (itinerary and itineraryData)
       match /itineraryData/{docId} {
@@ -130,14 +141,19 @@ service cloud.firestore {
       allow update, delete: if isAuthenticated() && (resource.data.reviewerId == request.auth.uid || isAdmin());
     }
 
-    // 7. Tripline Community Posts
+    // 7. Tripline Community Posts (Authenticated creators only; no anonymous/demo writes)
     match /posts/{postId} {
       allow read: if true;
-      allow create: if true;
-      allow update: if (isAuthenticated() && (resource.data.authorId == request.auth.uid || isAdmin())) ||
-                    request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likes', 'shares']) ||
-                    request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likes']) ||
-                    request.resource.data.diff(resource.data).affectedKeys().hasOnly(['shares']);
+      allow create: if isAuthenticated() && request.resource.data.authorId == request.auth.uid;
+      allow update: if isAuthenticated() && (
+        resource.data.authorId == request.auth.uid ||
+        isAdmin() ||
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likes', 'likedBy', 'shares']) ||
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likes', 'likedBy']) ||
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likes', 'shares']) ||
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likes']) ||
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['shares'])
+      );
       allow delete: if isAuthenticated() && (resource.data.authorId == request.auth.uid || isAdmin());
     }
 
@@ -223,36 +239,42 @@ service cloud.firestore {
     // 11. Service Provider Applications & Business Verification Requests
     match /providerApplications/{appId} {
       // Providers can read their own applications; Admins can read all applications
-      allow read: if isAuthenticated() || true;
-      // Providers and Admins can create applications
-      allow create: if isAuthenticated();
-      // Providers can update their pending/draft application; Admins can update status, notes & reviews
-      allow update: if isAuthenticated();
+      allow read: if isAuthenticated() && (resource.data.providerId == request.auth.uid || isAdmin());
+      // Providers and Admins can create applications for themselves
+      allow create: if isAuthenticated() && (request.resource.data.providerId == request.auth.uid || isAdmin());
+      // Providers can update their pending/draft application; Admins can review & approve
+      allow update: if isAuthenticated() && (
+        isAdmin() ||
+        (resource.data.providerId == request.auth.uid && request.resource.data.providerId == resource.data.providerId)
+      );
       // Only Master Admin can delete applications
       allow delete: if isAdmin();
     }
 
     // 12. Real Family & Friends Circle & In-App Real-time Chat
     match /familyCircles/{circleId} {
-      allow read: if true;
-      allow create, update, delete: if true;
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated() && request.resource.data.ownerId == request.auth.uid;
+      allow update, delete: if isAuthenticated() && (resource.data.ownerId == request.auth.uid || request.auth.uid in resource.data.memberIds || isAdmin());
     }
 
     match /familyMessages/{msgId} {
-      allow read: if true;
-      allow create, update, delete: if true;
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated() && request.resource.data.senderId == request.auth.uid;
+      allow update, delete: if isAuthenticated() && (resource.data.senderId == request.auth.uid || isAdmin());
     }
 
     // 13. Family Invitations & Friend Requests
     match /familyInvites/{inviteId} {
-      allow read: if true;
-      allow create, update, delete: if true;
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated() && request.resource.data.senderId == request.auth.uid;
+      allow update, delete: if isAuthenticated() && (resource.data.senderId == request.auth.uid || resource.data.receiverId == request.auth.uid || isAdmin());
     }
 
     // 14. Real Mutual Friendships & Family Connections
     match /familyFriendships/{friendshipId} {
-      allow read: if true;
-      allow create, update, delete: if true;
+      allow read: if isAuthenticated();
+      allow create, update, delete: if isAuthenticated();
     }
   }
 }

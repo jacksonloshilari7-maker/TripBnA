@@ -436,12 +436,79 @@
     return availMap[foodItemId] || { is_available: true, quantity_available: null, is_sold_out: false };
   }
 
+  function getActiveFoodServiceContext() {
+    const activeId = (typeof window.currentEditingServiceId !== 'undefined' && window.currentEditingServiceId)
+      || (typeof window.activeMenuServiceId !== 'undefined' && window.activeMenuServiceId)
+      || null;
+    const allSvcs = (typeof window.services !== 'undefined' && Array.isArray(window.services)) ? window.services : [];
+    const svc = activeId ? allSvcs.find(s => String(s.id) === String(activeId)) : null;
+    const user = window.currentUser || (window.auth && window.auth.currentUser) || null;
+    return {
+      serviceId: svc ? svc.id : (activeId || null),
+      providerId: (svc && (svc.providerId || svc.ownerId)) || (user && user.uid) || '',
+      providerEmail: (svc && (svc.providerEmail || svc.email)) || (user && user.email) || '',
+      svc
+    };
+  }
+
+  function isCurrentUserSuperAdmin() {
+    const user = window.currentUser || (window.auth && window.auth.currentUser) || null;
+    return Boolean(user && typeof window.isAdmin === 'function' && window.isAdmin(user));
+  }
+
+  function requireAdminActor(actionLabel) {
+    if (!isCurrentUserSuperAdmin()) {
+      alert(`🔒 Access Denied: Only the Master Admin can ${actionLabel || 'perform this action'}.`);
+      return false;
+    }
+    return true;
+  }
+
+  function canManageFoodServiceOrItem(targetServiceId, itemObj) {
+    const user = window.currentUser || (window.auth && window.auth.currentUser) || null;
+    if (!user || (!user.uid && !user.email)) {
+      alert('🔒 Please sign in with your verified email and password to manage your menu.');
+      if (typeof window.openModal === 'function') window.openModal('loginModal');
+      return false;
+    }
+    if (isCurrentUserSuperAdmin()) return true;
+
+    const allSvcs = (typeof window.services !== 'undefined' && Array.isArray(window.services)) ? window.services : [];
+    const ctx = getActiveFoodServiceContext();
+    const svcId = targetServiceId !== undefined && targetServiceId !== null ? targetServiceId : (itemObj && itemObj.serviceId) || ctx.serviceId;
+    const svc = svcId ? allSvcs.find(s => String(s.id) === String(svcId)) : ctx.svc;
+
+    if (svc && typeof window.canUserEditService === 'function') {
+      if (!window.canUserEditService(svc)) {
+        alert('🔒 Access Denied: You can only manage menus and availability for your own approved or pending business.');
+        return false;
+      }
+      return true;
+    }
+
+    if (itemObj) {
+      const uid = String(user.uid || '').trim();
+      const email = String(user.email || '').trim().toLowerCase();
+      const itemOwnerId = String(itemObj.providerId || itemObj.ownerId || '').trim();
+      const itemOwnerEmail = String(itemObj.providerEmail || '').trim().toLowerCase();
+      if ((uid && itemOwnerId && uid === itemOwnerId) || (email && itemOwnerEmail && email === itemOwnerEmail)) {
+        return true;
+      }
+    }
+
+    alert('🔒 Access Denied: You do not own this food service.');
+    return false;
+  }
+
   function getActiveProviderActorName() {
-    const sim = window.currentProviderSimulatedId;
-    if (sim === 'prov_mama_africa') return 'Mama Fatuma Loshilari (Provider)';
-    if (sim === 'admin') return 'Jackson Loshilari (Platform Admin)';
-    if (window.currentUser && window.currentUser.displayName) return window.currentUser.displayName;
-    return 'Authorized Food Provider';
+    const user = window.currentUser || (window.auth && window.auth.currentUser) || null;
+    if (isCurrentUserSuperAdmin()) {
+      return `${user?.displayName || 'Jackson Loshilari'} (Platform Admin)`;
+    }
+    if (user && (user.displayName || user.email)) {
+      return user.displayName || user.email;
+    }
+    return 'Authenticated User';
   }
 
   // Toggle item availability today (Section 4 & 8: Simple toggle AVAILABLE TODAY: ON/OFF)
@@ -449,6 +516,7 @@
     const allItems = getAllMasterFoodItems();
     const item = allItems.find(i => String(i.id) === String(foodItemId));
     if (!item) return;
+    if (!canManageFoodServiceOrItem(item.serviceId, item)) return;
 
     const availMap = getAllDailyAvailability();
     const current = availMap[foodItemId] || { is_available: true, quantity_available: null, is_sold_out: false };
@@ -493,6 +561,7 @@
     const allItems = getAllMasterFoodItems();
     const item = allItems.find(i => String(i.id) === String(foodItemId));
     if (!item) return;
+    if (!canManageFoodServiceOrItem(item.serviceId, item)) return;
 
     const availMap = getAllDailyAvailability();
     const current = availMap[foodItemId] || { is_available: true, quantity_available: null, is_sold_out: false };
@@ -530,11 +599,14 @@
 
   // Bulk category toggle
   function toggleCategoryDailyAvailability(categoryName, targetAvailable) {
+    const ctx = getActiveFoodServiceContext();
+    if (!canManageFoodServiceOrItem(ctx.serviceId)) return;
+
     const allItems = getAllMasterFoodItems();
     const availMap = getAllDailyAvailability();
     let updatedCount = 0;
 
-    allItems.filter(i => i.category === categoryName).forEach(item => {
+    allItems.filter(i => i.category === categoryName && (!ctx.serviceId || String(i.serviceId) === String(ctx.serviceId))).forEach(item => {
       const cur = availMap[item.id] || { is_available: true };
       availMap[item.id] = {
         ...cur,
@@ -552,7 +624,7 @@
     addFoodAuditLog({
       foodItemId: "bulk_" + categoryName,
       foodItemName: `Category: ${categoryName}`,
-      serviceId: 125,
+      serviceId: ctx.serviceId || 0,
       action: "AVAILABILITY_CHANGE",
       previousPrice: null,
       newPrice: null,
@@ -573,6 +645,7 @@
     const allItems = getAllMasterFoodItems();
     const item = allItems.find(i => String(i.id) === String(foodItemId));
     if (!item) return;
+    if (!canManageFoodServiceOrItem(item.serviceId, item)) return;
 
     const nextStatus = (item.status === 'TEMPORARILY_HIDDEN') ? 'AVAILABLE' : 'TEMPORARILY_HIDDEN';
     item.status = nextStatus;
@@ -602,6 +675,7 @@
     const allItems = getAllMasterFoodItems();
     const item = allItems.find(i => String(i.id) === String(foodItemId));
     if (!item) return;
+    if (!canManageFoodServiceOrItem(item.serviceId, item)) return;
 
     const isDisc = item.status === 'DISCONTINUED';
     const nextStatus = isDisc ? 'AVAILABLE' : 'DISCONTINUED';
@@ -652,7 +726,16 @@
     if (!container) return;
     container.innerHTML = "";
 
-    const allMasterItems = getAllMasterFoodItems();
+    const ctx = getActiveFoodServiceContext();
+    if (ctx.serviceId && !canManageFoodServiceOrItem(ctx.serviceId)) {
+      container.innerHTML = `<div style="padding:20px; color:#b91c1c; font-weight:700;">🔒 Access Restricted: Sign in with the owning account to view this dashboard.</div>`;
+      return;
+    }
+
+    const rawMasterItems = getAllMasterFoodItems();
+    const allMasterItems = ctx.serviceId
+      ? rawMasterItems.filter(i => String(i.serviceId) === String(ctx.serviceId) || (ctx.providerEmail && String(i.providerEmail || '').toLowerCase() === String(ctx.providerEmail).toLowerCase()))
+      : rawMasterItems;
     const availMap = getAllDailyAvailability();
 
     // Summary statistics
@@ -891,6 +974,9 @@
   let currentEditingDishId = null;
 
   function openAddDishModal(preSelectedCat) {
+    const ctx = getActiveFoodServiceContext();
+    if (!canManageFoodServiceOrItem(ctx.serviceId)) return;
+
     const modal = document.getElementById("foodDishEditorModal");
     if (!modal) return;
 
@@ -939,6 +1025,7 @@
     const allItems = getAllMasterFoodItems();
     const item = allItems.find(i => String(i.id) === String(foodItemId));
     if (!item) return;
+    if (!canManageFoodServiceOrItem(item.serviceId, item)) return;
 
     currentEditingDishId = item.id;
     const modal = document.getElementById("foodDishEditorModal");
@@ -1074,6 +1161,9 @@
 
   // Save Dish From Modal
   function saveDishFromModal() {
+    const ctx = getActiveFoodServiceContext();
+    if (!canManageFoodServiceOrItem(ctx.serviceId)) return;
+
     const name = (document.getElementById("dishEditorName")?.value || "").trim();
     const cat = document.getElementById("dishEditorCategory")?.value;
     const price = parseFloat(document.getElementById("dishEditorPrice")?.value);
@@ -1096,7 +1186,7 @@
 
     const allItems = getAllMasterFoodItems();
     const availMap = getAllDailyAvailability();
-    const isSuperAdmin = (window.currentUser && typeof window.isAdmin === 'function' && window.isAdmin(window.currentUser)) || window.currentProviderSimulatedId === 'admin';
+    const isSuperAdmin = isCurrentUserSuperAdmin();
 
     const isAvailableToday = availabilityVal === "available";
     const isSoldOut = availabilityVal === "sold_out";
@@ -1106,6 +1196,7 @@
       // Routine Edit of Existing Item
       const existing = allItems.find(i => String(i.id) === String(currentEditingDishId));
       if (!existing) return;
+      if (!canManageFoodServiceOrItem(existing.serviceId, existing)) return;
 
       const previousPrice = existing.price;
       const isPriceChanged = previousPrice !== price;
@@ -1168,14 +1259,16 @@
         showToast(`✓ Updated "${name}" successfully (Routine Edit: Instant Live)`);
       }
     } else {
-      // Brand New Food Item
+      // Brand New Food Item scoped to active service/provider owner
       const newId = "dish_" + Date.now() + "_" + Math.random().toString(36).substr(2, 4);
       const approvalStatus = isSuperAdmin ? "APPROVED" : "PENDING_ADMIN_APPROVAL";
+      const targetSvcId = ctx.serviceId || 0;
 
       const newItem = {
         id: newId,
-        serviceId: 125,
-        providerId: "prov_mama_africa",
+        serviceId: targetSvcId,
+        providerId: ctx.providerId,
+        providerEmail: ctx.providerEmail,
         category: cat,
         name: name,
         description: desc,
@@ -1206,7 +1299,7 @@
       addFoodAuditLog({
         foodItemId: newId,
         foodItemName: name,
-        serviceId: 125,
+        serviceId: targetSvcId,
         action: "NEW_DISH_SUBMITTED",
         previousPrice: null,
         newPrice: price,
@@ -1325,9 +1418,13 @@
   function renderAdminFoodMenusManagement() {
     const container = document.getElementById("adminFoodMenuContentContainer");
     if (!container) return;
+    if (!isCurrentUserSuperAdmin()) {
+      container.innerHTML = `<div style="padding:20px; color:#f87171; font-weight:700;">🔒 Admin access required.</div>`;
+      return;
+    }
 
     const allServices = (typeof window.services !== 'undefined' && Array.isArray(window.services)) ? window.services : [];
-    const foodServices = allServices.filter(s => s.type === 'Food' || s.serviceType === 'food');
+    const foodServices = allServices.filter(s => s.type === 'Food' || s.serviceType === 'food' || s.type === 'Accommodation');
 
     // Populate dropdown
     const selectEl = document.getElementById("adminFoodProviderSelect");
@@ -1530,6 +1627,7 @@
   }
 
   function adminApproveFoodDish(foodItemId) {
+    if (!requireAdminActor('approve food dishes')) return;
     const allItems = getAllMasterFoodItems();
     const item = allItems.find(i => String(i.id) === String(foodItemId));
     if (!item) return;
@@ -1562,6 +1660,7 @@
   window.adminApproveFoodDish = adminApproveFoodDish;
 
   function adminRejectFoodDish(foodItemId) {
+    if (!requireAdminActor('reject food dishes')) return;
     const reason = prompt("Enter rejection reason or guidance for the provider:", "Please upload higher quality photo or clarify ingredients.");
     if (reason === null) return;
 
@@ -1593,6 +1692,7 @@
   window.adminRejectFoodDish = adminRejectFoodDish;
 
   function adminSuspendFoodDish(foodItemId) {
+    if (!requireAdminActor('suspend food dishes')) return;
     const allItems = getAllMasterFoodItems();
     const item = allItems.find(i => String(i.id) === String(foodItemId));
     if (!item) return;
@@ -1621,6 +1721,7 @@
   window.adminSuspendFoodDish = adminSuspendFoodDish;
 
   function adminOverrideFoodAvailability(foodItemId, nextAvailable) {
+    if (!requireAdminActor('override food availability')) return;
     const allItems = getAllMasterFoodItems();
     const item = allItems.find(i => String(i.id) === String(foodItemId));
     if (!item) return;
@@ -1654,6 +1755,7 @@
   window.adminOverrideFoodAvailability = adminOverrideFoodAvailability;
 
   function adminApproveAllPendingFoodItems() {
+    if (!requireAdminActor('batch-approve pending food items')) return;
     const allItems = getAllMasterFoodItems();
     let count = 0;
     allItems.forEach(i => {
@@ -1670,7 +1772,7 @@
       addFoodAuditLog({
         foodItemId: "all_pending",
         foodItemName: "Batch Approval",
-        serviceId: 125,
+        serviceId: 0,
         action: "ADMIN_APPROVED",
         previousPrice: null,
         newPrice: null,
@@ -1692,6 +1794,7 @@
   window.adminApproveAllPendingFoodItems = adminApproveAllPendingFoodItems;
 
   function adminSuspendProvider(serviceId) {
+    if (!requireAdminActor('suspend food providers')) return;
     if (confirm("Suspend this food provider? All dishes will become temporarily hidden from travelers.")) {
       const allServices = (typeof window.services !== 'undefined') ? window.services : [];
       const svc = allServices.find(s => String(s.id) === String(serviceId));
@@ -1707,6 +1810,7 @@
   window.adminSuspendProvider = adminSuspendProvider;
 
   function adminApproveProvider(serviceId) {
+    if (!requireAdminActor('approve food providers')) return;
     const allServices = (typeof window.services !== 'undefined') ? window.services : [];
     const svc = allServices.find(s => String(s.id) === String(serviceId));
     if (svc) {

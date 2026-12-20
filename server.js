@@ -34,16 +34,16 @@ async function generateVideoCover(videoFilePath, videoFilename) {
 
     // Try extracting frame using multiple seek strategies for maximum compatibility (mp4, mov, webm, mkv)
     try {
-      await execAsync(`ffmpeg -y -ss 00:00:00.500 -i "${videoFilePath}" -vframes 1 -q:v 2 "${coverPath}"`);
+      await execAsync(`ffmpeg -y -ss 00:00:00.500 -i "${videoFilePath}" -vframes 1 -q:v 2 "${coverPath}"`, { timeout: 3000 });
     } catch (e1) {
       try {
-        await execAsync(`ffmpeg -y -i "${videoFilePath}" -ss 00:00:00.500 -vframes 1 -q:v 2 "${coverPath}"`);
+        await execAsync(`ffmpeg -y -i "${videoFilePath}" -ss 00:00:00.500 -vframes 1 -q:v 2 "${coverPath}"`, { timeout: 3000 });
       } catch (e2) {
         try {
-          await execAsync(`ffmpeg -y -i "${videoFilePath}" -vframes 1 -q:v 2 "${coverPath}"`);
+          await execAsync(`ffmpeg -y -i "${videoFilePath}" -vframes 1 -q:v 2 "${coverPath}"`, { timeout: 3000 });
         } catch (e3) {
           // Last resort: extract at 0s with fast seek
-          await execAsync(`ffmpeg -y -ss 0 -i "${videoFilePath}" -frames:v 1 -q:v 2 "${coverPath}"`);
+          await execAsync(`ffmpeg -y -ss 0 -i "${videoFilePath}" -frames:v 1 -q:v 2 "${coverPath}"`, { timeout: 3000 });
         }
       }
     }
@@ -369,27 +369,187 @@ app.post('/api/upload-batch', async (req, res) => {
 // - Daily Menu & Availability updates are date-aware and preserve Approved status
 // ============================================================================
 const servicesFilePath = path.join(__dirname, 'data', 'services.json');
+let cachedServicesList = null;
+let servicesWriteChain = Promise.resolve();
+let servicesHydratedFromFirestore = false;
+let servicesHydrationPromise = null;
+const deletedServiceIds = new Set();
+let lastServicesHydratedAt = 0;
+
+function normalizeTimestampLikeValue(val) {
+  if (val === null || val === undefined) return val;
+  if (Array.isArray(val)) {
+    return val.map(item => normalizeTimestampLikeValue(item));
+  }
+  if (typeof val === 'object') {
+    if (val._methodName === 'serverTimestamp') return new Date().toISOString();
+    if (typeof val.seconds === 'number' && Object.keys(val).length <= 3) {
+      return new Date(val.seconds * 1000).toISOString();
+    }
+    const nested = {};
+    for (const [nk, nv] of Object.entries(val)) {
+      if (nv === undefined || typeof nv === 'function') continue;
+      nested[nk] = normalizeTimestampLikeValue(nv);
+    }
+    return nested;
+  }
+  return val;
+}
+
+function cleanMediaArray(arr) {
+  if (!Array.isArray(arr)) return [];
+  return arr.filter(u => typeof u === 'string' && u.trim() && !u.trim().startsWith('blob:'));
+}
+
+function sanitizeServiceObject(svc) {
+  if (!svc || typeof svc !== 'object') return {};
+  const clean = {};
+  for (const [k, v] of Object.entries(svc)) {
+    if (k === 'firestoreSynced' || k === '_uploadPromise' || k === '_inFlightUploadPromise' || v === undefined || typeof v === 'function') continue;
+    if (k === 'images' || k === 'videos') {
+      clean[k] = cleanMediaArray(v);
+      continue;
+    }
+    clean[k] = normalizeTimestampLikeValue(v);
+  }
+  if (clean.id !== undefined) clean.id = String(clean.id);
+  return clean;
+}
+
+function getSvcTimeMs(svc) {
+  if (!svc) return 0;
+  const raw = svc.updatedAt || svc.approvedAt || svc.createdAt;
+  if (!raw) return 0;
+  if (typeof raw === 'object' && typeof raw.seconds === 'number') return raw.seconds * 1000;
+  const ms = new Date(raw).getTime();
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function mergeHydratedServices(localList = [], cloudList = []) {
+  const map = new Map();
+  for (const item of localList) {
+    if (!item || !item.id) continue;
+    const idStr = String(item.id);
+    if (deletedServiceIds.has(idStr)) continue;
+    map.set(idStr, sanitizeServiceObject({ ...item, id: idStr }));
+  }
+  for (const item of cloudList) {
+    if (!item || !item.id) continue;
+    const idStr = String(item.id);
+    if (deletedServiceIds.has(idStr)) continue;
+    const clean = sanitizeServiceObject({ ...item, id: idStr });
+    const existing = map.get(idStr);
+    if (!existing) {
+      map.set(idStr, clean);
+    } else if (getSvcTimeMs(clean) >= getSvcTimeMs(existing)) {
+      map.set(idStr, { ...existing, ...clean, id: idStr });
+    } else {
+      map.set(idStr, { ...clean, ...existing, id: idStr });
+    }
+  }
+  return Array.from(map.values());
+}
+
+async function hydrateServicesFromFirestoreRest(force = false) {
+  if (servicesHydrationPromise && !force) return servicesHydrationPromise;
+  servicesHydrationPromise = (async () => {
+    try {
+      const docs = [];
+      let pageToken = '';
+      let pages = 0;
+      do {
+        const url = `https://firestore.googleapis.com/v1/projects/tripbna/databases/(default)/documents/services?pageSize=100${pageToken ? '&pageToken=' + encodeURIComponent(pageToken) : ''}`;
+        const resp = await fetch(url, { signal: AbortSignal.timeout(7500) });
+        if (!resp.ok) {
+          console.warn(`Firestore REST list notice (${resp.status})`);
+          break;
+        }
+        const data = await resp.json();
+        if (Array.isArray(data.documents)) {
+          for (const d of data.documents) {
+            const parsed = parseFirestoreDoc(d);
+            if (parsed && parsed.id) docs.push(parsed);
+          }
+        }
+        pageToken = data.nextPageToken || '';
+        pages++;
+      } while (pageToken && pages < 10);
+
+      if (docs.length > 0) {
+        const currentLocal = Array.isArray(cachedServicesList) ? cachedServicesList : [];
+        const merged = mergeHydratedServices(currentLocal, docs);
+        servicesHydratedFromFirestore = true;
+        lastServicesHydratedAt = Date.now();
+        await saveServicesData(merged);
+        return merged;
+      }
+    } catch (err) {
+      console.warn('Firestore REST hydration notice:', err?.message || err);
+    } finally {
+      servicesHydrationPromise = null;
+    }
+    return cachedServicesList || [];
+  })();
+  return servicesHydrationPromise;
+}
 
 async function loadServicesData() {
-  try {
-    if (fs.existsSync(servicesFilePath)) {
-      const raw = await fsp.readFile(servicesFilePath, 'utf8');
-      return JSON.parse(raw);
+  if (!Array.isArray(cachedServicesList)) {
+    try {
+      if (fs.existsSync(servicesFilePath)) {
+        const raw = await fsp.readFile(servicesFilePath, 'utf8');
+        const parsed = JSON.parse(raw);
+        cachedServicesList = Array.isArray(parsed) ? parsed : [];
+      } else {
+        cachedServicesList = [];
+      }
+    } catch (e) {
+      console.warn('Error reading data/services.json:', e.message);
+      cachedServicesList = [];
     }
-  } catch (e) {
-    console.warn('Error reading data/services.json:', e.message);
   }
-  return [];
+  const staleMs = Date.now() - lastServicesHydratedAt;
+  if (!servicesHydratedFromFirestore) {
+    // Wait up to 4.5s for initial Firestore hydration when local cache is empty so /api/services/public returns real services immediately
+    if (cachedServicesList.length === 0) {
+      await raceWithTimeout(hydrateServicesFromFirestoreRest(), 4500);
+    } else {
+      hydrateServicesFromFirestoreRest().catch(() => {});
+      servicesHydratedFromFirestore = true;
+      lastServicesHydratedAt = Date.now();
+    }
+  } else if (staleMs > 60 * 1000) {
+    // Keep server cache fresh with Firestore without blocking the request
+    lastServicesHydratedAt = Date.now();
+    hydrateServicesFromFirestoreRest().catch(() => {});
+  }
+  return cachedServicesList;
 }
 
 async function saveServicesData(list) {
-  try {
-    await fsp.writeFile(servicesFilePath, JSON.stringify(list, null, 2), 'utf8');
-    return true;
-  } catch (e) {
-    console.error('Error saving data/services.json:', e);
-    return false;
-  }
+  cachedServicesList = Array.isArray(list) ? list : [];
+  const payload = JSON.stringify(cachedServicesList);
+  servicesWriteChain = servicesWriteChain.then(async () => {
+    try {
+      const dir = path.dirname(servicesFilePath);
+      if (!fs.existsSync(dir)) {
+        await fsp.mkdir(dir, { recursive: true });
+      }
+      await fsp.writeFile(servicesFilePath, payload, 'utf8');
+      return true;
+    } catch (e) {
+      console.error('Error saving data/services.json:', e);
+      return false;
+    }
+  });
+  return servicesWriteChain;
+}
+
+function raceWithTimeout(promise, ms = 1000) {
+  return Promise.race([
+    promise.catch(() => false),
+    new Promise((resolve) => setTimeout(() => resolve('timeout'), ms))
+  ]);
 }
 
 const verifiedTokenCache = new Map();
@@ -416,11 +576,13 @@ async function verifyFirebaseToken(req) {
     const resp = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${FIREBASE_API_KEY}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ idToken: token })
+      body: JSON.stringify({ idToken: token }),
+      signal: AbortSignal.timeout(6000)
     });
     const data = await resp.json();
     const u = data?.users?.[0];
     if (!resp.ok || !u || !u.localId || !u.email) {
+      console.warn('Firebase token lookup rejected:', data?.error?.message || `HTTP ${resp.status}`);
       return null;
     }
     const cleanEmail = String(u.email).toLowerCase().trim();
@@ -501,7 +663,110 @@ app.get('/api/services/public', async (req, res) => {
   }
 });
 
-// 3. POST /api/provider/services — Submit a new service (initially Pending admin approval)
+function toFirestoreValue(val) {
+  if (val === null || val === undefined) return { nullValue: null };
+  if (typeof val === 'boolean') return { booleanValue: val };
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val)) return { doubleValue: 0 };
+    return Number.isInteger(val) ? { integerValue: String(val) } : { doubleValue: val };
+  }
+  if (typeof val === 'string') return { stringValue: val };
+  if (Array.isArray(val)) {
+    return { arrayValue: { values: val.map(v => toFirestoreValue(v)) } };
+  }
+  if (typeof val === 'object') {
+    const fields = {};
+    for (const [k, v] of Object.entries(val)) {
+      if (v !== undefined) fields[k] = toFirestoreValue(v);
+    }
+    return { mapValue: { fields } };
+  }
+  return { stringValue: String(val) };
+}
+
+function fromFirestoreValue(v) {
+  if (!v || typeof v !== 'object') return null;
+  if ('stringValue' in v) return v.stringValue;
+  if ('integerValue' in v) return Number(v.integerValue);
+  if ('doubleValue' in v) return Number(v.doubleValue);
+  if ('booleanValue' in v) return Boolean(v.booleanValue);
+  if ('timestampValue' in v) return v.timestampValue;
+  if ('nullValue' in v) return null;
+  if ('arrayValue' in v) return Array.isArray(v.arrayValue?.values) ? v.arrayValue.values.map(fromFirestoreValue) : [];
+  if ('mapValue' in v) {
+    const obj = {};
+    const fields = v.mapValue?.fields || {};
+    for (const [k, fv] of Object.entries(fields)) {
+      obj[k] = fromFirestoreValue(fv);
+    }
+    return obj;
+  }
+  return null;
+}
+
+function parseFirestoreDoc(fsDoc, fallbackId) {
+  const fields = fsDoc && fsDoc.fields ? fsDoc.fields : {};
+  const parsed = {};
+  for (const [k, fv] of Object.entries(fields)) {
+    parsed[k] = fromFirestoreValue(fv);
+  }
+  const pathDocId = fsDoc?.name ? fsDoc.name.split('/').pop() : '';
+  parsed.id = pathDocId || (parsed.id ? String(parsed.id) : String(fallbackId || ''));
+  return parsed;
+}
+
+async function syncServiceToFirestoreRest(serviceObj, bearerToken) {
+  if (!serviceObj || !serviceObj.id || !bearerToken) return false;
+  try {
+    const docId = String(serviceObj.id);
+    const sanitized = sanitizeServiceObject(serviceObj);
+    const cleanPayload = {};
+    for (const [k, v] of Object.entries(sanitized)) {
+      if (k === 'id' || v === undefined) continue;
+      cleanPayload[k] = v;
+    }
+    const fields = {};
+    for (const [k, v] of Object.entries(cleanPayload)) {
+      fields[k] = toFirestoreValue(v);
+    }
+    const url = `https://firestore.googleapis.com/v1/projects/tripbna/databases/(default)/documents/services/${encodeURIComponent(docId)}`;
+    const resp = await fetch(url, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${bearerToken}`
+      },
+      body: JSON.stringify({ fields }),
+      signal: AbortSignal.timeout(4500)
+    });
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => '');
+      console.warn(`Firestore REST PATCH notice (${resp.status}) for ${docId}:`, errText.slice(0, 300));
+      return false;
+    }
+    return true;
+  } catch (err) {
+    console.warn('Firestore REST sync exception:', err?.message || err);
+    return false;
+  }
+}
+
+async function deleteServiceFromFirestoreRest(docId, bearerToken) {
+  if (!docId || !bearerToken) return false;
+  try {
+    const url = `https://firestore.googleapis.com/v1/projects/tripbna/databases/(default)/documents/services/${encodeURIComponent(String(docId))}`;
+    const resp = await fetch(url, {
+      method: 'DELETE',
+      headers: { 'Authorization': `Bearer ${bearerToken}` },
+      signal: AbortSignal.timeout(4000)
+    });
+    return resp.ok || resp.status === 404;
+  } catch (err) {
+    return false;
+  }
+}
+
+// 3. POST /api/provider/services — Submit a new service (initially Pending admin approval unless Admin)
 app.post('/api/provider/services', async (req, res) => {
   try {
     const authUser = await verifyFirebaseToken(req);
@@ -509,29 +774,54 @@ app.post('/api/provider/services', async (req, res) => {
       return res.status(401).json({ success: false, error: 'Authentication required to submit a service.' });
     }
 
-    const payload = req.body || {};
+    const payload = sanitizeServiceObject({ ...(req.body || {}) });
+    const firestoreSynced = Boolean(req.body?.firestoreSynced);
+
     if (!payload.name || !payload.type) {
       return res.status(400).json({ success: false, error: 'Service name and type are required.' });
     }
 
     const services = await loadServicesData();
+    const svcId = String(payload.id || `svc_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`);
+    deletedServiceIds.delete(svcId);
+    const resolvedProviderId = authUser.isAdmin ? (payload.providerId || authUser.userId) : authUser.userId;
+    const resolvedProviderEmail = authUser.isAdmin ? (payload.providerEmail || authUser.userEmail) : authUser.userEmail;
+    const nowIso = new Date().toISOString();
     const newService = {
       ...payload,
-      currency: payload.currency || 'TZS',
-      id: payload.id || `svc_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
-      providerId: authUser.isAdmin ? (payload.providerId || authUser.userId) : authUser.userId,
-      providerEmail: authUser.isAdmin ? (payload.providerEmail || authUser.userEmail) : authUser.userEmail,
+      currency: payload.currency || (payload.type === 'Accommodation' ? 'USD' : 'TZS'),
+      id: svcId,
+      providerId: resolvedProviderId,
+      ownerId: resolvedProviderId,
+      providerEmail: resolvedProviderEmail,
+      ownerEmail: resolvedProviderEmail,
       providerName: payload.providerName || payload.companyName || authUser.displayName || 'Verified Provider',
       // Always Pending on submission unless created by Platform Admin
       status: authUser.isAdmin ? (payload.status || 'Approved') : 'Pending',
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString()
+      createdAt: (typeof payload.createdAt === 'string' && payload.createdAt) ? payload.createdAt : nowIso,
+      updatedAt: nowIso
     };
 
-    services.unshift(newService);
+    if (newService.status === 'Approved' && !newService.approvedAt) {
+      newService.approvedAt = nowIso;
+    }
+
+    const existingIdx = services.findIndex(s => String(s.id) === svcId);
+    if (existingIdx !== -1) {
+      services[existingIdx] = { ...services[existingIdx], ...newService };
+    } else {
+      services.unshift(newService);
+    }
     await saveServicesData(services);
 
-    return res.json({ success: true, service: newService });
+    const bearerToken = getBearerToken(req);
+    let cloudSynced = firestoreSynced;
+    if (!firestoreSynced && bearerToken) {
+      const syncRes = await raceWithTimeout(syncServiceToFirestoreRest(newService, bearerToken), 3500);
+      cloudSynced = syncRes === true;
+    }
+
+    return res.json({ success: true, service: newService, cloudSynced });
   } catch (err) {
     console.error('POST /api/provider/services error:', err);
     return res.status(500).json({ success: false, error: 'Failed to create service' });
@@ -548,7 +838,8 @@ app.put('/api/provider/services/:id', async (req, res) => {
     }
 
     const { id } = req.params;
-    const updates = { ...(req.body || {}) };
+    const updates = sanitizeServiceObject({ ...(req.body || {}) });
+    const firestoreSynced = Boolean(req.body?.firestoreSynced);
     delete updates.id;
     delete updates.providerId;
     delete updates.providerEmail;
@@ -559,7 +850,27 @@ app.put('/api/provider/services/:id', async (req, res) => {
     }
 
     const services = await loadServicesData();
-    const idx = services.findIndex(s => String(s.id) === String(id));
+    let idx = services.findIndex(s => String(s.id) === String(id));
+    if (idx === -1) {
+      // Hydrate from Firestore REST if service exists only in Firestore
+      try {
+        const bearerToken = getBearerToken(req);
+        const fsResp = await fetch(`https://firestore.googleapis.com/v1/projects/tripbna/databases/(default)/documents/services/${encodeURIComponent(id)}`, {
+          headers: bearerToken ? { 'Authorization': `Bearer ${bearerToken}` } : {},
+          signal: AbortSignal.timeout(4000)
+        });
+        if (fsResp.ok) {
+          const fsDoc = await fsResp.json();
+          const fsSvc = parseFirestoreDoc(fsDoc, id);
+          if (!isServiceOwnedByUser(fsSvc, authUser)) {
+            return res.status(403).json({ success: false, error: 'Access Denied: You do not own this service listing.' });
+          }
+          services.unshift(fsSvc);
+          idx = 0;
+        }
+      } catch (fsErr) {}
+    }
+
     if (idx === -1) {
       return res.status(404).json({ success: false, error: 'Service not found.' });
     }
@@ -596,6 +907,11 @@ app.put('/api/provider/services/:id', async (req, res) => {
     services[idx] = svc;
     await saveServicesData(services);
 
+    if (!firestoreSynced) {
+      const bearerToken = getBearerToken(req);
+      await raceWithTimeout(syncServiceToFirestoreRest(svc, bearerToken), 3000);
+    }
+
     return res.json({
       success: true,
       service: svc,
@@ -607,6 +923,37 @@ app.put('/api/provider/services/:id', async (req, res) => {
   } catch (err) {
     console.error('PUT /api/provider/services/:id error:', err);
     return res.status(500).json({ success: false, error: 'Failed to update service' });
+  }
+});
+
+// 3c. DELETE /api/provider/services/:id — Delete owned or admin-managed service
+app.delete('/api/provider/services/:id', async (req, res) => {
+  try {
+    const authUser = await verifyFirebaseToken(req);
+    if (!authUser) {
+      return res.status(401).json({ success: false, error: 'Authentication required to delete a service.' });
+    }
+
+    const { id } = req.params;
+    deletedServiceIds.add(String(id));
+    const services = await loadServicesData();
+    const idx = services.findIndex(s => String(s.id) === String(id));
+    if (idx !== -1) {
+      if (!isServiceOwnedByUser(services[idx], authUser)) {
+        deletedServiceIds.delete(String(id));
+        return res.status(403).json({ success: false, error: 'Access Denied: You do not own this service listing.' });
+      }
+      services.splice(idx, 1);
+      await saveServicesData(services);
+    }
+
+    const bearerToken = getBearerToken(req);
+    await raceWithTimeout(deleteServiceFromFirestoreRest(id, bearerToken), 800);
+
+    return res.json({ success: true, id: String(id) });
+  } catch (err) {
+    console.error('DELETE /api/provider/services/:id error:', err);
+    return res.status(500).json({ success: false, error: 'Failed to delete service' });
   }
 });
 
@@ -673,9 +1020,9 @@ app.put('/api/provider/services/:id/menu', async (req, res) => {
           ...serviceSnapshot,
           id: String(id),
           currency: serviceSnapshot.currency || 'TZS',
-          providerId: serviceSnapshot.providerId || authUser.userId,
-          providerEmail: serviceSnapshot.providerEmail || authUser.userEmail,
-          status: authUser.isAdmin ? (serviceSnapshot.status || 'Approved') : (serviceSnapshot.status === 'Approved' ? 'Approved' : 'Pending')
+          providerId: authUser.isAdmin ? (serviceSnapshot.providerId || authUser.userId) : authUser.userId,
+          providerEmail: authUser.isAdmin ? (serviceSnapshot.providerEmail || authUser.userEmail) : authUser.userEmail,
+          status: authUser.isAdmin ? (serviceSnapshot.status || 'Approved') : 'Pending'
         };
         services.unshift(syncedSvc);
         idx = 0;
@@ -715,6 +1062,8 @@ app.put('/api/provider/services/:id/menu', async (req, res) => {
 
     services[idx] = svc;
     await saveServicesData(services);
+    const bearerToken = getBearerToken(req);
+    await raceWithTimeout(syncServiceToFirestoreRest(svc, bearerToken), 800);
 
     return res.json({
       success: true,
@@ -727,6 +1076,69 @@ app.put('/api/provider/services/:id/menu', async (req, res) => {
   }
 });
 
+// Helper to verify or hydrate a service from Cloud Firestore / snapshot when missing from local cache
+async function resolveOrVerifyProviderService(req, res, id, authUser, services, fallbackType, serviceSnapshot) {
+  let idx = services.findIndex(s => String(s.id) === String(id));
+  if (idx === -1) {
+    let firestoreOwnedSvc = null;
+    try {
+      const bearerToken = getBearerToken(req);
+      const fsResp = await fetch(`https://firestore.googleapis.com/v1/projects/tripbna/databases/(default)/documents/services/${encodeURIComponent(id)}`, {
+        headers: bearerToken ? { 'Authorization': `Bearer ${bearerToken}` } : {}
+      });
+      if (fsResp.ok) {
+        const fsDoc = await fsResp.json();
+        const fields = fsDoc && fsDoc.fields ? fsDoc.fields : {};
+        const strVal = (f) => (f && f.stringValue !== undefined ? f.stringValue : '');
+        const numVal = (f) => (f && (f.doubleValue !== undefined ? Number(f.doubleValue) : (f.integerValue !== undefined ? Number(f.integerValue) : 0)));
+        const fsSvc = {
+          id: String(id),
+          name: strVal(fields.name),
+          type: strVal(fields.type) || fallbackType,
+          place: strVal(fields.place),
+          price: numVal(fields.price),
+          currency: strVal(fields.currency) || 'TZS',
+          providerId: strVal(fields.providerId),
+          ownerId: strVal(fields.ownerId),
+          userId: strVal(fields.userId),
+          providerEmail: strVal(fields.providerEmail),
+          ownerEmail: strVal(fields.ownerEmail),
+          providerName: strVal(fields.providerName),
+          status: strVal(fields.status) || 'Pending'
+        };
+        if (!isServiceOwnedByUser(fsSvc, authUser)) {
+          res.status(403).json({ success: false, error: 'Access Denied: Only the Platform Admin or exact owning Service Provider can edit this service.' });
+          return { handled: true };
+        }
+        firestoreOwnedSvc = fsSvc;
+      }
+    } catch (fsLookupErr) {
+      console.warn('Firestore REST ownership check notice:', fsLookupErr?.message || fsLookupErr);
+    }
+
+    if (firestoreOwnedSvc) {
+      services.unshift(firestoreOwnedSvc);
+      idx = 0;
+    } else if (serviceSnapshot && typeof serviceSnapshot === 'object' && isServiceOwnedByUser(serviceSnapshot, authUser)) {
+      const syncedSvc = {
+        ...serviceSnapshot,
+        id: String(id),
+        type: serviceSnapshot.type || fallbackType,
+        currency: serviceSnapshot.currency || 'USD',
+        providerId: authUser.isAdmin ? (serviceSnapshot.providerId || authUser.userId) : authUser.userId,
+        providerEmail: authUser.isAdmin ? (serviceSnapshot.providerEmail || authUser.userEmail) : authUser.userEmail,
+        status: authUser.isAdmin ? (serviceSnapshot.status || 'Approved') : 'Pending'
+      };
+      services.unshift(syncedSvc);
+      idx = 0;
+    } else {
+      res.status(404).json({ success: false, error: `${fallbackType} service not found.` });
+      return { handled: true };
+    }
+  }
+  return { handled: false, idx };
+}
+
 // 5. PUT /api/provider/services/:id/accommodation-availability — Accommodation Provider Room Availability Management
 app.put('/api/provider/services/:id/accommodation-availability', async (req, res) => {
   try {
@@ -736,13 +1148,12 @@ app.put('/api/provider/services/:id/accommodation-availability', async (req, res
     }
 
     const { id } = req.params;
-    const { availableRooms, date, isAvailable, vacancyReason } = req.body || {};
+    const { availableRooms, date, isAvailable, vacancyReason, serviceSnapshot } = req.body || {};
 
     const services = await loadServicesData();
-    const idx = services.findIndex(s => String(s.id) === String(id));
-    if (idx === -1) {
-      return res.status(404).json({ success: false, error: 'Accommodation service not found.' });
-    }
+    const resolved = await resolveOrVerifyProviderService(req, res, id, authUser, services, 'Accommodation', serviceSnapshot);
+    if (resolved.handled) return;
+    const idx = resolved.idx;
 
     const svc = services[idx];
     if (!isServiceOwnedByUser(svc, authUser)) {
@@ -750,9 +1161,13 @@ app.put('/api/provider/services/:id/accommodation-availability', async (req, res
     }
 
     const targetDate = (date || new Date().toISOString().split('T')[0]).trim();
+    const svcCurrency = svc.currency || serviceSnapshot?.currency || 'USD';
 
     if (Array.isArray(availableRooms)) {
-      svc.availableRooms = availableRooms;
+      svc.availableRooms = availableRooms.map(rm => ({
+        ...rm,
+        currency: rm?.currency || svcCurrency
+      }));
     }
     if (typeof isAvailable === 'boolean') {
       svc.isAvailable = isAvailable;
@@ -760,12 +1175,15 @@ app.put('/api/provider/services/:id/accommodation-availability', async (req, res
     if (vacancyReason) {
       svc.vacancyReason = vacancyReason;
     }
+    svc.currency = svcCurrency;
     svc.availabilityDate = targetDate;
     svc.availabilityUpdatedAt = new Date().toISOString();
     svc.status = svc.status || 'Pending';
 
     services[idx] = svc;
     await saveServicesData(services);
+    const bearerToken = getBearerToken(req);
+    await raceWithTimeout(syncServiceToFirestoreRest(svc, bearerToken), 800);
 
     return res.json({
       success: true,
@@ -787,13 +1205,12 @@ app.put('/api/provider/services/:id/transport-availability', async (req, res) =>
     }
 
     const { id } = req.params;
-    const { availableFleet, date, isAvailable } = req.body || {};
+    const { availableFleet, date, isAvailable, serviceSnapshot } = req.body || {};
 
     const services = await loadServicesData();
-    const idx = services.findIndex(s => String(s.id) === String(id));
-    if (idx === -1) {
-      return res.status(404).json({ success: false, error: 'Transport service not found.' });
-    }
+    const resolved = await resolveOrVerifyProviderService(req, res, id, authUser, services, 'Transport', serviceSnapshot);
+    if (resolved.handled) return;
+    const idx = resolved.idx;
 
     const svc = services[idx];
     if (!isServiceOwnedByUser(svc, authUser)) {
@@ -801,19 +1218,26 @@ app.put('/api/provider/services/:id/transport-availability', async (req, res) =>
     }
 
     const targetDate = (date || new Date().toISOString().split('T')[0]).trim();
+    const svcCurrency = svc.currency || serviceSnapshot?.currency || 'USD';
 
     if (Array.isArray(availableFleet)) {
-      svc.availableFleet = availableFleet;
+      svc.availableFleet = availableFleet.map(v => ({
+        ...v,
+        currency: v?.currency || svcCurrency
+      }));
     }
     if (typeof isAvailable === 'boolean') {
       svc.isAvailable = isAvailable;
     }
+    svc.currency = svcCurrency;
     svc.availabilityDate = targetDate;
     svc.availabilityUpdatedAt = new Date().toISOString();
     svc.status = svc.status || 'Pending';
 
     services[idx] = svc;
     await saveServicesData(services);
+    const bearerToken = getBearerToken(req);
+    await raceWithTimeout(syncServiceToFirestoreRest(svc, bearerToken), 800);
 
     return res.json({
       success: true,
@@ -830,25 +1254,61 @@ app.put('/api/provider/services/:id/transport-availability', async (req, res) =>
 app.post('/api/admin/services/:id/approve', async (req, res) => {
   try {
     const authUser = await verifyFirebaseToken(req);
-    if (!authUser || !authUser.isAdmin) {
+    if (!authUser) {
+      return res.status(401).json({ success: false, error: 'Authentication expired or missing. Please sign in again.', code: 'AUTH_REQUIRED' });
+    }
+    if (!authUser.isAdmin) {
       return res.status(403).json({ success: false, error: 'Access Denied: Only Platform Admin Jackson Loshilari can approve services.' });
     }
 
     const { id } = req.params;
+    deletedServiceIds.delete(String(id));
+    const { firestoreSynced = false, serviceSnapshot = null } = req.body || {};
     const services = await loadServicesData();
-    const idx = services.findIndex(s => String(s.id) === String(id));
+    let idx = services.findIndex(s => String(s.id) === String(id));
+    if (idx === -1 && serviceSnapshot && typeof serviceSnapshot === 'object') {
+      services.unshift(sanitizeServiceObject({ ...serviceSnapshot, id: String(id) }));
+      idx = 0;
+    }
+    if (idx === -1) {
+      try {
+        const bearerToken = getBearerToken(req);
+        const fsResp = await fetch(`https://firestore.googleapis.com/v1/projects/tripbna/databases/(default)/documents/services/${encodeURIComponent(id)}`, {
+          headers: bearerToken ? { 'Authorization': `Bearer ${bearerToken}` } : {},
+          signal: AbortSignal.timeout(4000)
+        });
+        if (fsResp.ok) {
+          const fsDoc = await fsResp.json();
+          services.unshift(sanitizeServiceObject(parseFirestoreDoc(fsDoc, id)));
+          idx = 0;
+        }
+      } catch (e) {}
+    }
     if (idx === -1) {
       return res.status(404).json({ success: false, error: 'Service not found.' });
     }
 
+    if (serviceSnapshot && typeof serviceSnapshot === 'object') {
+      services[idx] = sanitizeServiceObject({ ...services[idx], ...serviceSnapshot, id: String(id) });
+    } else {
+      services[idx] = sanitizeServiceObject(services[idx]);
+    }
     services[idx].status = 'Approved';
     services[idx].approvedAt = new Date().toISOString();
+    services[idx].updatedAt = services[idx].approvedAt;
+    services[idx].approvedBy = authUser.userEmail;
+    services[idx].createdByAdminExplicitly = true;
     delete services[idx].rejectionReason;
 
     await saveServicesData(services);
+    if (!firestoreSynced) {
+      const bearerToken = getBearerToken(req);
+      await raceWithTimeout(syncServiceToFirestoreRest(services[idx], bearerToken), 1500);
+    }
 
     return res.json({ success: true, message: `Service "${services[idx].name}" is now Approved and live!`, service: services[idx] });
   } catch (err) {
+    console.error('POST /api/admin/services/:id/approve error:', err);
     return res.status(500).json({ success: false, error: 'Failed to approve service' });
   }
 });
@@ -857,26 +1317,63 @@ app.post('/api/admin/services/:id/approve', async (req, res) => {
 app.post('/api/admin/services/:id/reject', async (req, res) => {
   try {
     const authUser = await verifyFirebaseToken(req);
-    if (!authUser || !authUser.isAdmin) {
+    if (!authUser) {
+      return res.status(401).json({ success: false, error: 'Authentication expired or missing. Please sign in again.', code: 'AUTH_REQUIRED' });
+    }
+    if (!authUser.isAdmin) {
       return res.status(403).json({ success: false, error: 'Access Denied: Only Platform Admin Jackson Loshilari can reject services.' });
     }
 
     const { id } = req.params;
-    const { reason = 'Needs Revision' } = req.body || {};
+    const { reason = 'Needs Revision', status = 'Needs Revision', firestoreSynced = false, serviceSnapshot = null } = req.body || {};
     const services = await loadServicesData();
-    const idx = services.findIndex(s => String(s.id) === String(id));
+    let idx = services.findIndex(s => String(s.id) === String(id));
+    if (idx === -1 && serviceSnapshot && typeof serviceSnapshot === 'object') {
+      services.unshift(sanitizeServiceObject({ ...serviceSnapshot, id: String(id) }));
+      idx = 0;
+    }
+    if (idx === -1) {
+      try {
+        const bearerToken = getBearerToken(req);
+        const fsResp = await fetch(`https://firestore.googleapis.com/v1/projects/tripbna/databases/(default)/documents/services/${encodeURIComponent(id)}`, {
+          headers: bearerToken ? { 'Authorization': `Bearer ${bearerToken}` } : {},
+          signal: AbortSignal.timeout(4000)
+        });
+        if (fsResp.ok) {
+          const fsDoc = await fsResp.json();
+          services.unshift(sanitizeServiceObject(parseFirestoreDoc(fsDoc, id)));
+          idx = 0;
+        }
+      } catch (e) {}
+    }
     if (idx === -1) {
       return res.status(404).json({ success: false, error: 'Service not found.' });
     }
 
-    services[idx].status = 'Needs Revision';
-    services[idx].rejectionReason = reason;
+    if (serviceSnapshot && typeof serviceSnapshot === 'object') {
+      services[idx] = sanitizeServiceObject({ ...services[idx], ...serviceSnapshot, id: String(id) });
+    } else {
+      services[idx] = sanitizeServiceObject(services[idx]);
+    }
+    services[idx].status = status;
+    if (status === 'Suspended') {
+      services[idx].suspensionReason = reason;
+    } else {
+      services[idx].rejectionReason = reason;
+    }
     services[idx].rejectedAt = new Date().toISOString();
+    services[idx].updatedAt = services[idx].rejectedAt;
+    services[idx].reviewedBy = authUser.userEmail;
 
     await saveServicesData(services);
+    if (!firestoreSynced) {
+      const bearerToken = getBearerToken(req);
+      await raceWithTimeout(syncServiceToFirestoreRest(services[idx], bearerToken), 1500);
+    }
 
-    return res.json({ success: true, message: `Service "${services[idx].name}" marked as Needs Revision.`, service: services[idx] });
+    return res.json({ success: true, message: `Service "${services[idx].name}" marked as ${status}.`, service: services[idx] });
   } catch (err) {
+    console.error('POST /api/admin/services/:id/reject error:', err);
     return res.status(500).json({ success: false, error: 'Failed to reject service' });
   }
 });
@@ -1589,6 +2086,36 @@ app.post('/api/auth/login', async (req, res) => {
   }
 });
 
+app.post('/api/auth/refresh', async (req, res) => {
+  try {
+    const { refreshToken } = req.body || {};
+    if (!refreshToken) {
+      return res.status(400).json({ success: false, error: 'refreshToken is required.' });
+    }
+    const resp = await fetch(`https://securetoken.googleapis.com/v1/token?key=${FIREBASE_API_KEY}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: String(refreshToken)
+      }).toString()
+    });
+    const data = await resp.json();
+    if (!resp.ok || data.error || !data.id_token) {
+      return res.status(401).json({ success: false, error: data.error?.message || 'Could not refresh token.' });
+    }
+    return res.json({
+      success: true,
+      idToken: data.id_token,
+      refreshToken: data.refresh_token || String(refreshToken),
+      userId: data.user_id || ''
+    });
+  } catch (err) {
+    console.warn('Server auth refresh exception:', err?.message || err);
+    return res.status(503).json({ success: false, error: 'Token refresh temporarily unavailable.' });
+  }
+});
+
 app.post('/api/auth/signup', async (req, res) => {
   try {
     const { name, email, password } = req.body || {};
@@ -1688,8 +2215,11 @@ app.get('/api/users/registered', async (req, res) => {
     if (!authUser) {
       return res.status(401).json({ success: false, error: 'Authentication required.' });
     }
+    const bearerToken = getBearerToken(req);
     const firestoreUrl = `https://firestore.googleapis.com/v1/projects/tripbna/databases/(default)/documents/users`;
-    const response = await fetch(firestoreUrl);
+    const response = await fetch(firestoreUrl, {
+      headers: bearerToken ? { 'Authorization': `Bearer ${bearerToken}` } : {}
+    });
     if (!response.ok) {
       return res.status(502).json({ success: false, error: 'Could not fetch users from Firebase' });
     }
@@ -1702,12 +2232,13 @@ app.get('/api/users/registered', async (req, res) => {
       }
       const docId = doc.name.split('/').pop();
       const uid = raw.uid || docId;
+      const canViewEmail = authUser.isAdmin || String(uid) === String(authUser.userId);
       return {
         uid,
         id: uid,
         name: raw.name || raw.displayName || '',
         displayName: raw.displayName || raw.name || '',
-        email: raw.email || '',
+        email: canViewEmail ? (raw.email || '') : '',
         photoURL: raw.photoURL || '',
         occupation: raw.occupation || '',
         bio: raw.bio || ''
@@ -1730,5 +2261,6 @@ app.get('*', (req, res) => {
 
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`Server running on http://0.0.0.0:${PORT}`);
+  loadServicesData().catch(() => {});
 });
 

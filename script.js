@@ -120,51 +120,80 @@ window.uploadFileToStorage = async function(path, file) {
   if (!file) return null;
   if (typeof file === 'string' && (file.startsWith('http') || file.startsWith('/') || file.startsWith('data:'))) return file;
   if (file._uploadedUrl && !file._uploadedUrl.startsWith('blob:')) return file._uploadedUrl;
-
-  // Pre-compress image client-side to minimize upload payload and latency
-  let toUpload = file;
-  if (typeof window.compressImageFile === 'function' && file instanceof Blob && file.type && file.type.startsWith('image/')) {
+  if (file._preUploadPromise) {
     try {
-      toUpload = await window.compressImageFile(file, 1600, 0.82);
+      const pre = await file._preUploadPromise;
+      if (pre && !pre.startsWith('blob:')) return pre;
     } catch(e) {}
   }
-
-  // 1. Try high-speed server multipart upload first
-  try {
-    const fd = new FormData();
-    fd.append('file', toUpload, toUpload.name || (toUpload.type?.startsWith('video') ? 'video.mp4' : 'photo.jpg'));
-    const resp = await fetch('/api/upload-file', { method: 'POST', body: fd });
-    if (resp.ok) {
-      const data = await resp.json();
-      if (data && data.success && data.url) {
-        file._uploadedUrl = data.url;
-        if (data.coverUrl) {
-          file._coverUrl = data.coverUrl;
-          file.poster = data.coverUrl;
-        }
-        if (data.type === 'video' && window.triplineVideoUrls) window.triplineVideoUrls.add(data.url);
-        return data.url;
-      }
-    }
-  } catch (srvErr) {
-    console.warn("Multipart server upload notice:", srvErr.message);
+  if (file._inFlightUploadPromise) {
+    return file._inFlightUploadPromise;
   }
 
-  // 2. Reliable permanent compressed base64 fallback (never expires like transient blob URLs)
-  try {
-    const base64Url = await new Promise((res) => {
-      const r = new FileReader();
-      r.onload = ev => res(ev.target.result);
-      r.onerror = () => res(null);
-      r.readAsDataURL(toUpload);
-    });
-    if (base64Url) {
-      file._uploadedUrl = base64Url;
-      return base64Url;
+  file._inFlightUploadPromise = (async () => {
+    // Pre-compress image client-side to minimize upload payload and latency
+    let toUpload = file;
+    if (typeof window.compressImageFile === 'function' && file instanceof Blob && file.type && file.type.startsWith('image/')) {
+      try {
+        toUpload = await window.compressImageFile(file, 1280, 0.78);
+      } catch(e) {}
     }
-  } catch(e) {}
 
-  return null;
+    // 1. Try high-speed server multipart upload first
+    try {
+      const fd = new FormData();
+      fd.append('file', toUpload, toUpload.name || (toUpload.type?.startsWith('video') ? 'video.mp4' : 'photo.jpg'));
+      const fetchOpts = { method: 'POST', body: fd };
+      if (typeof AbortSignal !== 'undefined' && AbortSignal.timeout) {
+        fetchOpts.signal = AbortSignal.timeout(10000);
+      }
+      const resp = await fetch('/api/upload-file', fetchOpts);
+      if (resp.ok) {
+        const data = await resp.json();
+        if (data && data.success && data.url) {
+          file._uploadedUrl = data.url;
+          if (data.coverUrl) {
+            file._coverUrl = data.coverUrl;
+            file.poster = data.coverUrl;
+          }
+          if (data.type === 'video' && window.triplineVideoUrls) window.triplineVideoUrls.add(data.url);
+          return data.url;
+        }
+      }
+    } catch (srvErr) {
+      console.warn("Multipart server upload notice:", srvErr.message);
+    }
+
+    // 2. Compact base64 fallback (kept small so Firestore writes never stall or exceed doc limits)
+    try {
+      let compactBlob = toUpload;
+      if (typeof window.compressImageFile === 'function' && toUpload instanceof Blob && toUpload.type && toUpload.type.startsWith('image/') && toUpload.size > 140 * 1024) {
+        try {
+          compactBlob = await window.compressImageFile(toUpload, 720, 0.65);
+        } catch(e) {}
+      }
+      if (!compactBlob.size || compactBlob.size <= 350 * 1024) {
+        const base64Url = await new Promise((res) => {
+          const r = new FileReader();
+          r.onload = ev => res(ev.target.result);
+          r.onerror = () => res(null);
+          r.readAsDataURL(compactBlob);
+        });
+        if (base64Url) {
+          file._uploadedUrl = base64Url;
+          return base64Url;
+        }
+      }
+    } catch(e) {}
+
+    return null;
+  })();
+
+  try {
+    return await file._inFlightUploadPromise;
+  } finally {
+    delete file._inFlightUploadPromise;
+  }
 };
 
 window.isFirebaseReady = true;
