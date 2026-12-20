@@ -3467,7 +3467,7 @@ body { font-family: Arial, sans-serif; margin:0; background:#f8f8f8; }
   #cartModal .panel { width:96vw; max-width:820px; max-height:92dvh; overflow:hidden; display:flex; flex-direction:column; background:#ffffff; color:#0f172a; border-radius:16px; padding:20px; box-shadow:0 20px 40px rgba(0,0,0,0.2); border:1px solid #e2e8f0; }
 
   /* notifications toast */
-  #toast { position:fixed; left:50%; transform:translateX(-50%); bottom:96px; z-index:12000; display:none; background:rgba(0,0,0,0.8); color:white; padding:10px 14px; border-radius:10px; }
+  #toast { position:fixed; left:50%; transform:translateX(-50%); bottom:96px; z-index:30000; display:none; background:rgba(15,23,42,0.95); color:white; padding:11px 16px; border-radius:10px; box-shadow:0 10px 25px rgba(0,0,0,0.35); max-width:92vw; text-align:center; font-weight:600; font-size:13px; }
   
 #groupOverlay{
   position:fixed;
@@ -6220,7 +6220,7 @@ body { font-family: Arial, sans-serif; margin:0; padding:20px; background:#f0f2f
           </div>
         </div>
 
-        <form id="providerForm">
+        <form id="providerForm" novalidate>
           <!-- 1. Service Provider & Company Information (Required for All Providers) -->
           <div style="background:#f8fafc; border:1.5px solid #cbd5e1; border-radius:10px; padding:14px; margin-bottom:16px;">
             <div style="font-weight:800; font-size:13px; color:#0f172a; margin-bottom:10px; display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:6px;">
@@ -6332,6 +6332,7 @@ body { font-family: Arial, sans-serif; margin:0; padding:20px; background:#f0f2f
             </div>
           </div>
 
+          <div id="spFormFeedbackBanner" style="display:none; margin-top:14px; padding:11px 14px; border-radius:8px; font-size:13px; font-weight:700; line-height:1.4;"></div>
           <div style="display:flex; gap:8px; margin-top:14px; flex-wrap:wrap;">
             <button class="primary" type="submit" id="spSubmitBtn" style="background:#047857; font-weight:700; padding:9px 18px; border-radius:8px;">Submit Service for Admin Approval</button>
             <button type="button" class="ghost" id="spCancelEditBtn" style="display:none; color:#dc2626; border-color:#fecaca;" onclick="cancelServiceEdit()">✕ Cancel Edit</button>
@@ -13968,14 +13969,39 @@ Last Updated: April 2026 | Version 2.0 | TripBnA Platform Policies
       `).join('');
     }
 
+    function showProviderFormFeedback(msg, kind = 'error') {
+      const banner = document.getElementById('spFormFeedbackBanner');
+      if (!banner) return;
+      if (!msg) {
+        banner.style.display = 'none';
+        banner.textContent = '';
+        return;
+      }
+      const isOk = kind === 'success';
+      const isInfo = kind === 'info';
+      banner.style.display = 'block';
+      banner.style.background = isOk ? '#f0fdf4' : (isInfo ? '#eff6ff' : '#fef2f2');
+      banner.style.color = isOk ? '#166534' : (isInfo ? '#1e40af' : '#b91c1c');
+      banner.style.border = `1.5px solid ${isOk ? '#86efac' : (isInfo ? '#93c5fd' : '#fca5a5')}`;
+      banner.textContent = msg;
+    }
+
     function clearProviderForm() {
-      document.getElementById('providerForm').reset();
-      document.getElementById('typeFields').innerHTML = '';
+      const form = document.getElementById('providerForm');
+      if (form) {
+        form.reset();
+        form.querySelectorAll('.input').forEach(el => { el.style.outline = ''; el.style.borderColor = ''; });
+      }
+      const tf = document.getElementById('typeFields');
+      if (tf) tf.innerHTML = '';
       pendingProviderMedia = [];
       updateProviderMediaPreview();
       currentEditingServiceId = null;
       const submitBtn = document.getElementById('spSubmitBtn');
-      if (submitBtn) submitBtn.textContent = 'Submit for Approval';
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.textContent = 'Submit Service for Admin Approval';
+      }
       const cancelBtn = document.getElementById('spCancelEditBtn');
       if (cancelBtn) cancelBtn.style.display = 'none';
     }
@@ -13987,33 +14013,93 @@ Last Updated: April 2026 | Version 2.0 | TripBnA Platform Policies
     }
     window.cancelServiceEdit = cancelServiceEdit;
 
-    // Provider Form Submission Handler (Cloud Persistence + RBAC)
+    // Provider Form Submission Handler (Cloud Persistence + RBAC + Strict Pending Approval Flow)
     document.getElementById('providerForm').addEventListener('submit', async (e) => {
       e.preventDefault();
+      showProviderFormFeedback('');
 
-      if (!window.currentUser) {
-        showToast("⚠️ Please sign in or create an account first to list services on TripBnA.");
-        openModal('loginModal');
+      const formEl = document.getElementById('providerForm');
+      if (formEl) {
+        formEl.querySelectorAll('.input').forEach(el => { el.style.outline = ''; el.style.borderColor = ''; });
+      }
+
+      const sdkUser = (window.auth && window.auth.currentUser) || null;
+      const activeUser = sdkUser || window.currentUser;
+      if (!activeUser || (!activeUser.uid && !activeUser.email)) {
+        const msg = "⚠️ Please sign in or create an account first to list services on TripBnA.";
+        showProviderFormFeedback(msg, 'error');
+        showToast(msg, 4000);
+        if (typeof openModal === 'function') openModal('loginModal');
         return;
       }
 
-      const submitBtn = document.getElementById('spSubmitBtn');
-      if (submitBtn) {
-        submitBtn.disabled = true;
-        submitBtn.textContent = 'Saving to Cloud...';
+      const failField = (elId, label) => {
+        const el = document.getElementById(elId);
+        const msg = `⚠️ Please fill in: ${label}`;
+        if (el) {
+          el.style.borderColor = '#dc2626';
+          el.style.outline = '2px solid rgba(220,38,38,0.28)';
+          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          try { el.focus({ preventScroll: true }); } catch(_) { try { el.focus(); } catch(__) {} }
+        }
+        showProviderFormFeedback(msg, 'error');
+        showToast(msg, 4200);
+      };
+
+      const companyNameVal = (document.getElementById('sp_company_name')?.value || '').trim();
+      const fullNameVal = (document.getElementById('sp_full_name')?.value || '').trim();
+      const emailVal = (document.getElementById('sp_email')?.value || '').trim();
+      const phoneVal = (document.getElementById('sp_phone')?.value || '').trim();
+      const typeVal = (document.getElementById('sp_type')?.value || '').trim();
+      const nameVal = (document.getElementById('sp_name')?.value || '').trim();
+      const placeVal = (document.getElementById('sp_place')?.value || '').trim();
+      const priceRaw = document.getElementById('sp_price')?.value;
+      const priceNum = parseFloat(priceRaw || '0');
+
+      if (!companyNameVal) return failField('sp_company_name', 'Name of Company / Business');
+      if (!fullNameVal) return failField('sp_full_name', 'Full Name of Contact Person');
+      if (!emailVal || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailVal)) return failField('sp_email', 'Valid Official Contact Email');
+      if (!phoneVal) return failField('sp_phone', 'Contact Phone Number');
+      if (!typeVal) return failField('sp_type', 'Service Sector (Transport, Accommodation, or Food)');
+      if (!nameVal) return failField('sp_name', 'Service Name / Title');
+      if (!placeVal) return failField('sp_place', 'Location (City / Place / Region)');
+      if (!Number.isFinite(priceNum) || priceNum < 1) return failField('sp_price', 'Base Starting Price (must be 1 or more)');
+
+      if (typeVal === 'Transport') {
+        if (!document.getElementById('sp_trans_mode')?.value) return failField('sp_trans_mode', 'Transport Mode (Rent / Book)');
+        if (!(document.getElementById('sp_trans_capacity')?.value || '').trim()) return failField('sp_trans_capacity', 'Passenger Capacity');
+      } else if (typeVal === 'Accommodation') {
+        const accCatVal = document.getElementById('acc_category')?.value || '';
+        if (!accCatVal) return failField('acc_category', 'Accommodation Category');
+        if (accCatVal === 'Custom Category' && !(document.getElementById('acc_custom_category')?.value || '').trim()) {
+          return failField('acc_custom_category', 'Custom Accommodation Category Name');
+        }
+        if (!(document.getElementById('acc_roomType')?.value || '').trim()) return failField('acc_roomType', 'Room Type / Unit Category');
+      } else if (typeVal === 'Food') {
+        if (!document.getElementById('food_dining_type')?.value) return failField('food_dining_type', 'Dining Establishment Type');
+        if (!(document.getElementById('food_type')?.value || '').trim()) return failField('food_type', 'Cuisine Specialty');
       }
 
-      try {
-        const name = document.getElementById('sp_name').value.trim();
-        const type = document.getElementById('sp_type').value;
-        const place = document.getElementById('sp_place').value.trim();
-        const price = parseFloat(document.getElementById('sp_price').value || 0);
+      const submitBtn = document.getElementById('spSubmitBtn');
+      const originalBtnText = submitBtn ? submitBtn.textContent : 'Submit Service for Admin Approval';
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = '⏳ Saving to Cloud...';
+      }
+      showProviderFormFeedback('⏳ Uploading media & saving your service to TripBnA Cloud...', 'info');
 
-        // Mandatory company and contact information
-        const companyName = document.getElementById('sp_company_name')?.value.trim() || '';
-        const contactPerson = document.getElementById('sp_full_name')?.value.trim() || (window.currentUser.displayName || window.currentUser.email.split('@')[0]);
-        const email = document.getElementById('sp_email')?.value.trim() || window.currentUser.email;
-        const phone = document.getElementById('sp_phone')?.value.trim() || '+255 754 123 456';
+      try {
+        const activeUid = String((sdkUser && sdkUser.uid) || activeUser.uid || '').trim();
+        const activeEmail = String((sdkUser && sdkUser.email) || activeUser.email || '').trim();
+        const name = nameVal;
+        const type = typeVal;
+        const place = placeVal;
+        const price = priceNum;
+
+        const companyName = companyNameVal;
+        const contactPerson = fullNameVal || activeUser.displayName || (activeEmail ? activeEmail.split('@')[0] : 'Service Provider');
+        const email = emailVal || activeEmail;
+        const phone = phoneVal;
         const whatsapp = document.getElementById('sp_whatsapp')?.value.trim() || phone;
         const offers = document.getElementById('sp_offers')?.value.trim() || '';
         const description = document.getElementById('sp_description')?.value.trim() || '';
@@ -14062,6 +14148,7 @@ Last Updated: April 2026 | Version 2.0 | TripBnA Platform Policies
             accommodationCategory = accCatSelect;
           }
           roomType = document.getElementById("acc_roomType")?.value.trim() || "";
+          capacity = document.getElementById("acc_capacity")?.value.trim() || "";
           amenities = document.getElementById("acc_amenities")?.value.trim() || "";
           specialOffers = document.getElementById("acc_specialOffers")?.value.trim() || offers;
           mealsInclusion = document.getElementById("acc_meals")?.value || "Breakfast Included";
@@ -14077,22 +14164,26 @@ Last Updated: April 2026 | Version 2.0 | TripBnA Platform Policies
           priceUnit = "/ meal";
         }
 
-        // Process images and playable videos
+        // Process images and playable videos with a strict timeout so uploads can never hang submission
         const finalImages = [];
         const finalVideos = [];
+        const raceMedia = (p, ms = 6000) => Promise.race([
+          Promise.resolve(p).catch(() => null),
+          new Promise(resolve => setTimeout(() => resolve(null), ms))
+        ]);
 
         await Promise.all(pendingProviderMedia.map(async (item) => {
           if (item.source === 'file') {
             let resUrl = item.uploadedUrl;
             if (!resUrl && item._uploadPromise) {
-              resUrl = await item._uploadPromise;
+              resUrl = await raceMedia(item._uploadPromise, 6000);
             }
-            if (!resUrl && item.file) {
+            if (!resUrl && item.file && typeof window.uploadFileToStorage === 'function') {
               const path = `services/${type.toLowerCase()}/${Date.now()}_${item.file.name}`;
-              resUrl = await window.uploadFileToStorage(path, item.file);
+              resUrl = await raceMedia(window.uploadFileToStorage(path, item.file), 6000);
             }
             const final = resUrl || (item.url && !String(item.url).startsWith('blob:') ? item.url : '');
-            if (final) {
+            if (final && !String(final).startsWith('blob:')) {
               if (item.type === 'video') finalVideos.push(final);
               else finalImages.push(final);
             }
@@ -14108,7 +14199,7 @@ Last Updated: April 2026 | Version 2.0 | TripBnA Platform Policies
           else finalImages.push("https://images.unsplash.com/photo-1549924231-f129b911e442?auto=format&fit=crop&w=600&q=80");
         }
 
-        const isUserAdmin = isAdmin(window.currentUser);
+        const isUserAdmin = isAdmin(activeUser);
         const servicePayload = {
           name,
           type,
@@ -14150,30 +14241,32 @@ Last Updated: April 2026 | Version 2.0 | TripBnA Platform Policies
           // Media
           images: finalImages,
           videos: finalVideos,
-          providerId: window.currentUser.uid,
-          ownerId: window.currentUser.uid,
-          providerEmail: window.currentUser.email,
-          ownerEmail: window.currentUser.email,
-          providerName: companyName || contactPerson || (window.currentUser.displayName || window.currentUser.email.split('@')[0]),
-          // NOTE: ANY SERVICE POSTED BY SERVICE PROVIDER MUST BE APPROVED BY ADMIN
-          status: isUserAdmin ? "Approved" : "Pending",
-          approvedAt: isUserAdmin ? new Date().toISOString() : "",
-          createdByAdminExplicitly: isUserAdmin,
+          providerId: activeUid,
+          ownerId: activeUid,
+          providerEmail: activeEmail,
+          ownerEmail: activeEmail,
+          providerName: companyName || contactPerson || (activeUser.displayName || (activeEmail ? activeEmail.split('@')[0] : 'Service Provider')),
+          // Every NEW registration submitted via "Submit Service for Admin Approval" starts in Pending Admin Approval
+          status: "Pending",
+          approvedAt: "",
+          createdByAdminExplicitly: false,
           updatedAt: window.serverTimestamp ? window.serverTimestamp() : new Date().toISOString()
         };
+
+        let scrollTargetId = 'pendingTable';
 
         if (currentEditingServiceId) {
           const existingSvc = services.find(s => String(s.id) === String(currentEditingServiceId));
           if (!existingSvc || !canUserEditService(existingSvc)) {
-            alert("Permission Denied: Only the Service Provider who owns this listing or Platform Admin Jackson Loshilari can save edits.");
-            if (submitBtn) {
-              submitBtn.disabled = false;
-              submitBtn.textContent = '💾 Update & Save Service';
-            }
+            const msg = "Permission Denied: Only the Service Provider who owns this listing or Platform Admin Jackson Loshilari can save edits.";
+            showProviderFormFeedback(msg, 'error');
+            showToast(msg, 4500);
             return;
           }
-          servicePayload.providerId = existingSvc.providerId || existingSvc.ownerId || window.currentUser.uid;
-          servicePayload.providerEmail = existingSvc.providerEmail || window.currentUser.email;
+          servicePayload.providerId = existingSvc.providerId || existingSvc.ownerId || activeUid;
+          servicePayload.ownerId = existingSvc.ownerId || servicePayload.providerId;
+          servicePayload.providerEmail = existingSvc.providerEmail || existingSvc.ownerEmail || activeEmail;
+          servicePayload.ownerEmail = existingSvc.ownerEmail || servicePayload.providerEmail;
           servicePayload.providerName = existingSvc.providerName || companyName || contactPerson;
           if (existingSvc.rating) servicePayload.rating = existingSvc.rating;
           if (existingSvc.reviewCount) servicePayload.reviewCount = existingSvc.reviewCount;
@@ -14194,14 +14287,17 @@ Last Updated: April 2026 | Version 2.0 | TripBnA Platform Policies
 
           if (isUserAdmin) {
             servicePayload.status = existingSvc.status || "Approved";
+            if (servicePayload.status === "Approved") servicePayload.approvedAt = existingSvc.approvedAt || new Date().toISOString();
           } else if (isBigChange) {
             servicePayload.status = "Pending";
             servicePayload.requiresAdminApproval = true;
             const changedList = [nameChanged ? 'Business Name' : '', placeChanged ? 'Location' : '', typeChanged ? 'Category/Type' : '', companyChanged ? 'Company' : ''].filter(Boolean).join(', ');
             servicePayload.adminNotes = `Vital details modified by owner (${changedList}). Awaiting Platform Admin Jackson Loshilari approval.`;
           } else {
-            servicePayload.status = existingSvc.status || "Approved";
+            servicePayload.status = existingSvc.status || "Pending";
+            if (servicePayload.status === "Approved") servicePayload.approvedAt = existingSvc.approvedAt || "";
           }
+          scrollTargetId = String(servicePayload.status || '').toLowerCase() === 'approved' ? 'approvedTable' : 'pendingTable';
 
           const nowIso = new Date().toISOString();
           const firestoreUpdatePayload = {
@@ -14216,6 +14312,8 @@ Last Updated: April 2026 | Version 2.0 | TripBnA Platform Policies
           let firestoreUpdateOk = false;
           let backendUpdateOk = false;
           let updatedFromServer = null;
+          let backendErrMsg = '';
+          let authExpired = false;
 
           const fsPromise = (window.db && window.doc && (window.setDoc || window.updateDoc))
             ? window.raceFirestoreWrite(
@@ -14234,22 +14332,29 @@ Last Updated: April 2026 | Version 2.0 | TripBnA Platform Policies
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(cleanUpdatePayload)
               });
-              if (putResp.ok) {
-                const putData = await putResp.json();
-                if (putData && putData.success) {
-                  backendUpdateOk = true;
-                  updatedFromServer = putData.service || null;
-                }
+              const putData = await putResp.json().catch(() => null);
+              if (putResp.ok && putData && putData.success) {
+                backendUpdateOk = true;
+                updatedFromServer = putData.service || null;
+              } else {
+                if (putResp.status === 401) authExpired = true;
+                backendErrMsg = (putData && putData.error) || `HTTP ${putResp.status}`;
               }
             } catch(putErr) {
               console.warn("Backend PUT service error:", putErr);
+              backendErrMsg = putErr?.message || 'Network error';
             }
           })();
 
           await Promise.allSettled([fsPromise, backendPromise]);
 
           if (!firestoreUpdateOk && !backendUpdateOk) {
-            showToast("❌ Could not save changes. Please sign in again and retry.");
+            const msg = authExpired
+              ? "🔒 Session expired. Please sign in again and retry saving changes."
+              : `❌ Could not save changes${backendErrMsg ? ' (' + backendErrMsg + ')' : ''}. Please sign in again and retry.`;
+            showProviderFormFeedback(msg, 'error');
+            showToast(msg, 5000);
+            if (authExpired && typeof openModal === 'function') openModal('loginModal');
             return;
           }
 
@@ -14265,24 +14370,26 @@ Last Updated: April 2026 | Version 2.0 | TripBnA Platform Policies
           window.services = services;
           if (typeof rememberBackendService === 'function') rememberBackendService(mergedUpdated);
 
-          if (isUserAdmin) {
-            showToast("Service updated and approved by Admin!");
-          } else if (isBigChange) {
-            showToast("⚠️ Vital change detected (Name/Location/Type/Company). Submitted to Platform Admin Jackson Loshilari for review!");
-          } else {
-            showToast("✅ Service details updated successfully! Daily changes are live.");
-          }
+          const okMsg = isUserAdmin
+            ? `✅ Service "${name}" updated successfully!`
+            : (isBigChange
+              ? `⚠️ Vital change saved for "${name}". Submitted to Admin for re-approval.`
+              : `✅ "${name}" updated successfully! Your changes are saved.`);
+          showProviderFormFeedback(okMsg, 'success');
+          showToast(okMsg, 4500);
         } else {
           const nowIso = new Date().toISOString();
           const generatedId = `svc_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
           const firestoreCreatePayload = {
             ...servicePayload,
+            status: "Pending",
             isAvailable: servicePayload.isAvailable !== false,
             createdAt: window.serverTimestamp ? window.serverTimestamp() : nowIso,
             updatedAt: window.serverTimestamp ? window.serverTimestamp() : nowIso
           };
           const cleanCreatePayload = {
             ...servicePayload,
+            status: "Pending",
             id: generatedId,
             isAvailable: servicePayload.isAvailable !== false,
             createdAt: nowIso,
@@ -14292,6 +14399,8 @@ Last Updated: April 2026 | Version 2.0 | TripBnA Platform Policies
           let firestoreCreateOk = false;
           let backendCreateOk = false;
           let createdFromServer = null;
+          let backendErrMsg = '';
+          let authExpired = false;
 
           const fsPromise = (window.db && window.doc && window.setDoc)
             ? window.raceFirestoreWrite(
@@ -14314,31 +14423,39 @@ Last Updated: April 2026 | Version 2.0 | TripBnA Platform Policies
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(cleanCreatePayload)
               });
-              if (postResp.ok) {
-                const postData = await postResp.json();
-                if (postData && postData.success) {
-                  backendCreateOk = true;
-                  createdFromServer = postData.service || null;
-                }
+              const postData = await postResp.json().catch(() => null);
+              if (postResp.ok && postData && postData.success) {
+                backendCreateOk = true;
+                createdFromServer = postData.service || null;
+              } else {
+                if (postResp.status === 401) authExpired = true;
+                backendErrMsg = (postData && postData.error) || `HTTP ${postResp.status}`;
+                console.warn("Backend POST /api/provider/services rejected:", postResp.status, postData);
               }
             } catch(backendErr) {
               console.warn("Backend service submission notice:", backendErr);
+              backendErrMsg = backendErr?.message || 'Network error';
             }
           })();
 
           await Promise.allSettled([fsPromise, backendPromise]);
 
           if (!firestoreCreateOk && !backendCreateOk) {
-            showToast("❌ Could not publish service. Please sign in again and retry.");
+            const msg = authExpired
+              ? "🔒 Your login session expired. Please sign in again and re-submit your service."
+              : `❌ Could not save service to Cloud${backendErrMsg ? ' (' + backendErrMsg + ')' : ''}. Please sign in again and retry.`;
+            showProviderFormFeedback(msg, 'error');
+            showToast(msg, 5500);
+            if (authExpired && typeof openModal === 'function') openModal('loginModal');
             return;
           }
 
           // Mark provider role in Firestore users doc asynchronously so UI finishes immediately
-          if (!isUserAdmin && window.db && window.setDoc && window.doc && window.currentUser.uid) {
-            window.setDoc(window.doc(window.db, "users", String(window.currentUser.uid)), {
-              uid: window.currentUser.uid,
-              email: window.currentUser.email,
-              name: contactPerson || window.currentUser.displayName || window.currentUser.email.split('@')[0],
+          if (!isUserAdmin && window.db && window.setDoc && window.doc && activeUid) {
+            window.setDoc(window.doc(window.db, "users", activeUid), {
+              uid: activeUid,
+              email: activeEmail,
+              name: contactPerson || activeUser.displayName || (activeEmail ? activeEmail.split('@')[0] : 'Service Provider'),
               phone: phone || '',
               companyName: companyName || '',
               role: 'provider',
@@ -14347,17 +14464,19 @@ Last Updated: April 2026 | Version 2.0 | TripBnA Platform Policies
           }
 
           const finalSavedSvc = createdFromServer
-            ? { ...cleanCreatePayload, ...createdFromServer, id: String(createdFromServer.id || cleanCreatePayload.id) }
+            ? { ...cleanCreatePayload, ...createdFromServer, status: createdFromServer.status || 'Pending', id: String(createdFromServer.id || cleanCreatePayload.id) }
             : cleanCreatePayload;
-          if (!services.some(s => String(s.id) === String(finalSavedSvc.id))) {
-            services.unshift(finalSavedSvc);
-          }
+          if (!Array.isArray(services)) services = [];
+          const existingIdx = services.findIndex(s => String(s.id) === String(finalSavedSvc.id));
+          if (existingIdx !== -1) services[existingIdx] = { ...services[existingIdx], ...finalSavedSvc };
+          else services.unshift(finalSavedSvc);
           window.services = services;
           if (typeof rememberBackendService === 'function') rememberBackendService(finalSavedSvc);
 
-          showToast(isUserAdmin 
-            ? "✅ Service created and Approved!" 
-            : "📋 Service submitted for Admin Approval! It is placed in PENDING review. Admin Jackson Loshilari will review and approve it before it becomes visible in user search.");
+          const okMsg = `✅ "${name}" saved to Cloud and placed in PENDING for Admin Approval! Once approved by Admin, it will appear in user search and you can edit daily availability anytime.`;
+          showProviderFormFeedback(okMsg, 'success');
+          showToast(okMsg, 5500);
+          scrollTargetId = 'pendingTable';
         }
 
         if (type) {
@@ -14365,27 +14484,29 @@ Last Updated: April 2026 | Version 2.0 | TripBnA Platform Policies
         }
         clearProviderForm();
         if (typeof updateProviderPillarsUI === 'function') updateProviderPillarsUI();
-        renderAccommodationSection();
-        renderFoodSection();
-        if (typeof renderTransportSection === 'function') renderTransportSection();
-        if (typeof updateTransportStartingPricesAndCounts === 'function') updateTransportStartingPricesAndCounts();
-        renderTables();
-        if (typeof refreshAdminBadgesAndDashboard === 'function') {
-          refreshAdminBadgesAndDashboard();
+        if (typeof safeRenderAllServiceViews === 'function') {
+          safeRenderAllServiceViews();
+        } else {
+          renderAccommodationSection();
+          renderFoodSection();
+          if (typeof renderTransportSection === 'function') renderTransportSection();
+          if (typeof updateTransportStartingPricesAndCounts === 'function') updateTransportStartingPricesAndCounts();
+          renderTables();
+          if (typeof refreshAdminBadgesAndDashboard === 'function') refreshAdminBadgesAndDashboard();
         }
-        if (document.getElementById('adminDashboardOverlay')?.style.display === 'flex' && typeof switchAdminTab === 'function') {
-          switchAdminTab(currentAdminTab);
-        }
-        if (document.getElementById('searchPanel')?.style.display === 'block' && typeof runSearch === 'function') {
-          runSearch(currentSearchTerm, currentSearchCategory);
-        }
+        setTimeout(() => {
+          const tbl = document.getElementById(scrollTargetId);
+          if (tbl) tbl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }, 120);
       } catch(err) {
         console.error("Save service error:", err);
-        showToast("⚠️ Could not save service: " + (err.message || err));
+        const msg = "⚠️ Could not save service: " + (err.message || err);
+        showProviderFormFeedback(msg, 'error');
+        showToast(msg, 5000);
       } finally {
         if (submitBtn) {
           submitBtn.disabled = false;
-          submitBtn.textContent = 'Submit Service for Admin Approval';
+          submitBtn.textContent = currentEditingServiceId ? originalBtnText : 'Submit Service for Admin Approval';
         }
       }
     });
@@ -16774,11 +16895,14 @@ Last Updated: April 2026 | Version 2.0 | TripBnA Platform Policies
         if (category && String(s.type || '').toLowerCase() !== String(category).toLowerCase()) return false;
 
         if (term) {
-          const matchName = (s.name || '').toLowerCase().includes(term);
-          const matchPlace = (s.place || '').toLowerCase().includes(term);
-          const matchType = (s.type || '').toLowerCase().includes(term);
-          const matchExtra = ((s.roomType || '') + ' ' + (s.foodType || '') + ' ' + (s.amenities || '')).toLowerCase().includes(term);
-          if (!matchName && !matchPlace && !matchType && !matchExtra) return false;
+          const haystack = [
+            s.name, s.place, s.type, s.companyName, s.providerBusinessName,
+            s.description, s.offers, s.specialOffers,
+            s.roomType, s.accommodationCategory, s.amenities, s.mealsInclusion,
+            s.foodType, s.foodDiningType, s.foodServiceFormat, s.foodDietary,
+            s.vehicleCategory, s.transportType, s.vehicleModel, s.transportMode, s.coverage, s.pickup
+          ].filter(Boolean).join(' ').toLowerCase();
+          if (!haystack.includes(term)) return false;
         }
 
         return true;
@@ -16796,6 +16920,11 @@ Last Updated: April 2026 | Version 2.0 | TripBnA Platform Policies
       searchResultsDiv.innerHTML = results.map(s => {
         const sliderHtml = renderServiceMediaSlider(s);
         const canEdit = canUserEditService(s);
+        const priceText = escapeHTML(formatMoneyAmount(s.price || 0, s.currency || 'USD'));
+        const unitText = escapeHTML(s.priceUnit || (s.type === 'Accommodation' ? '/ night' : s.type === 'Food' ? '/ meal' : '/ day'));
+        const availLabel = s.isAvailable === false
+          ? `<span style="color:#dc2626; font-weight:700;">🔴 Currently Full</span>`
+          : `<span style="color:#15803d; font-weight:700;">🟢 Available</span>`;
 
         return `<div class="service-card" data-id="${s.id}" data-type="${s.type}" style="display:flex; gap:16px; align-items:flex-start; flex-wrap:wrap; padding:16px; border-radius:12px; margin-bottom:16px; background:#fff; border:1px solid #e2e8f0; box-shadow:0 2px 8px rgba(0,0,0,0.04);">
           <div style="width:280px; min-width:240px; flex-shrink:0;">
@@ -16807,21 +16936,32 @@ Last Updated: April 2026 | Version 2.0 | TripBnA Platform Policies
               <span class="badge" style="background:#f0fdf4; color:#15803d; border:1px solid #bbf7d0; font-size:11px; padding:2px 8px; border-radius:6px; font-weight:700;">Cloud Verified</span>
             </div>
             <div class="service-meta" style="margin:4px 0 8px 0; color:#15803d; font-weight:700; font-size:15px;">
-              ${s.type} • 📍 ${escapeHTML(s.place || 'Tanzania')} • $${s.price}
+              ${escapeHTML(s.type)} • 📍 ${escapeHTML(s.place || 'Tanzania')} • ${priceText} <span style="font-size:12px; color:#64748b;">${unitText}</span> • ${availLabel}
             </div>
+            ${s.companyName || s.providerBusinessName ? `<div style="font-size:12px; color:#334155; margin-bottom:4px;">🏢 <strong>${escapeHTML(s.companyName || s.providerBusinessName)}</strong>${s.phone ? ` • 📞 ${escapeHTML(s.phone)}` : ''}</div>` : ''}
+            ${s.description ? `<div class="muted" style="font-size:12.5px; margin-bottom:4px; line-height:1.45;">${escapeHTML(s.description)}</div>` : ''}
 
             ${s.type === "Accommodation" ? `
               <div class="muted" style="margin-top:4px; font-size:13px; line-height:1.5;">
-                🛏 Room: <strong>${escapeHTML(s.roomType || "Deluxe Suite")}</strong><br>
+                ${s.accommodationCategory ? `🏷️ Category: <strong>${escapeHTML(s.accommodationCategory)}</strong> • ` : ''}🛏 Room: <strong>${escapeHTML(s.roomType || "Deluxe Suite")}</strong>${s.mealsInclusion ? ` • 🍳 ${escapeHTML(s.mealsInclusion)}` : ''}<br>
                 ⭐ Amenities: ${escapeHTML(s.amenities || "Wi-Fi, AC, Balcony")}
-                ${s.specialOffers ? `<br>🎁 Offer: <span style="color:#0284c7; font-weight:700;">${escapeHTML(s.specialOffers)}</span>` : ''}
+                ${s.specialOffers || s.offers ? `<br>🎁 Offer: <span style="color:#0284c7; font-weight:700;">${escapeHTML(s.specialOffers || s.offers)}</span>` : ''}
               </div>
             ` : ""}
 
             ${s.type === "Food" ? `
               <div class="muted" style="margin-top:4px; font-size:13px; line-height:1.5;">
-                🍽️ Category: <strong>${escapeHTML(s.foodType || "Swahili & International Dining")}</strong>
-                ${s.specialOffers ? `<br>🎁 Special: <span style="color:#0284c7; font-weight:700;">${escapeHTML(s.specialOffers)}</span>` : ''}
+                🍽️ ${s.foodDiningType ? `<strong>${escapeHTML(s.foodDiningType)}</strong> • ` : ''}Cuisine: <strong>${escapeHTML(s.foodType || "Swahili & International Dining")}</strong>${s.foodServiceFormat ? ` • ${escapeHTML(s.foodServiceFormat)}` : ''}
+                ${s.foodDietary ? `<br>🥗 Dietary: ${escapeHTML(s.foodDietary)}` : ''}
+                ${s.specialOffers || s.offers ? `<br>🎁 Special: <span style="color:#0284c7; font-weight:700;">${escapeHTML(s.specialOffers || s.offers)}</span>` : ''}
+              </div>
+            ` : ""}
+
+            ${s.type === "Transport" ? `
+              <div class="muted" style="margin-top:4px; font-size:13px; line-height:1.5;">
+                🚗 ${escapeHTML(s.transportMode || 'Rent')} • <strong>${escapeHTML(s.vehicleCategory || s.transportType || 'Vehicle')}</strong>${s.vehicleModel ? ` (${escapeHTML(s.vehicleModel)})` : ''}${s.capacity ? ` • 👥 ${escapeHTML(String(s.capacity))}` : ''}
+                ${s.driverOption ? `<br>👨‍✈️ ${escapeHTML(s.driverOption)}` : ''}${s.coverage ? ` • 🗺️ ${escapeHTML(s.coverage)}` : ''}
+                ${s.specialOffers || s.offers ? `<br>🎁 Offer: <span style="color:#0284c7; font-weight:700;">${escapeHTML(s.specialOffers || s.offers)}</span>` : ''}
               </div>
             ` : ""}
 
@@ -24743,13 +24883,9 @@ window.adminApproveAllMenuDishes = adminApproveAllMenuDishes;
       const date = currentFdmDate || new Date().toISOString().split('T')[0];
 
       try {
-        const headers = (typeof getProviderAuthHeaders === 'function')
-          ? await getProviderAuthHeaders({ 'Content-Type': 'application/json' })
-          : { 'Content-Type': 'application/json' };
-
-        const resp = await fetch(`/api/provider/services/${encodeURIComponent(svc.id)}/menu`, {
+        const resp = await fetchWithAuthRetry(`/api/provider/services/${encodeURIComponent(svc.id)}/menu`, {
           method: 'PUT',
-          headers,
+          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             date: date,
             menu: currentFdmMenuData,
@@ -24759,15 +24895,17 @@ window.adminApproveAllMenuDishes = adminApproveAllMenuDishes;
               place: svc.place,
               price: svc.price,
               currency: svc.currency || 'USD',
-              providerId: svc.providerId,
-              providerEmail: svc.providerEmail,
+              providerId: svc.providerId || svc.ownerId,
+              ownerId: svc.ownerId || svc.providerId,
+              providerEmail: svc.providerEmail || svc.ownerEmail,
+              ownerEmail: svc.ownerEmail || svc.providerEmail,
               providerName: svc.providerName,
               status: svc.status
             }
           })
         });
 
-        const data = await resp.json();
+        const data = await resp.json().catch(() => ({}));
         if (!resp.ok || !data.success) {
           throw new Error(data.error || 'Backend rejected menu update (Ownership verification failed).');
         }
@@ -24784,19 +24922,26 @@ window.adminApproveAllMenuDishes = adminApproveAllMenuDishes;
           localStorage.setItem(menuStorageKey(svc.id), JSON.stringify(currentFdmMenuData));
         } catch(e) {}
 
-        if (window.db && window.updateDoc && window.doc) {
+        if (window.db && window.doc && (window.setDoc || window.updateDoc)) {
           try {
-            await window.updateDoc(window.doc(window.db, "services", String(svc.id)), {
+            const fsMenuPatch = {
               todayMenu: currentFdmMenuData,
-              [`dailyMenu.${date}`]: currentFdmMenuData,
+              dailyMenu: svc.dailyMenu,
               currentMenuDate: date,
               menu: currentFdmMenuData,
               updatedAt: window.serverTimestamp ? window.serverTimestamp() : new Date().toISOString()
-            });
+            };
+            await window.raceFirestoreWrite(
+              window.setDoc
+                ? window.setDoc(window.doc(window.db, "services", String(svc.id)), fsMenuPatch, { merge: true })
+                : window.updateDoc(window.doc(window.db, "services", String(svc.id)), fsMenuPatch),
+              5000
+            );
           } catch(fsErr) {
             console.warn("Firestore menu sync notice:", fsErr);
           }
         }
+        if (typeof rememberBackendService === 'function') rememberBackendService(svc);
 
         closeFoodDailyMenuModal();
         renderTables();
@@ -24990,12 +25135,9 @@ window.adminApproveAllMenuDishes = adminApproveAllMenuDishes;
     const anyAvailable = currentAccRoomsData.some(r => r.isAvailable && r.availableUnits > 0);
 
     try {
-      const headers = (typeof getProviderAuthHeaders === 'function')
-        ? await getProviderAuthHeaders({ 'Content-Type': 'application/json' })
-        : { 'Content-Type': 'application/json' };
-      const resp = await fetch(`/api/provider/services/${encodeURIComponent(svc.id)}/accommodation-availability`, {
+      const resp = await fetchWithAuthRetry(`/api/provider/services/${encodeURIComponent(svc.id)}/accommodation-availability`, {
         method: 'PUT',
-        headers,
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           date: date,
           availableRooms: currentAccRoomsData,
@@ -25006,15 +25148,17 @@ window.adminApproveAllMenuDishes = adminApproveAllMenuDishes;
             place: svc.place,
             price: svc.price,
             currency: svc.currency || 'USD',
-            providerId: svc.providerId,
-            providerEmail: svc.providerEmail,
+            providerId: svc.providerId || svc.ownerId,
+            ownerId: svc.ownerId || svc.providerId,
+            providerEmail: svc.providerEmail || svc.ownerEmail,
+            ownerEmail: svc.ownerEmail || svc.providerEmail,
             providerName: svc.providerName,
             status: svc.status
           }
         })
       });
 
-      const data = await resp.json();
+      const data = await resp.json().catch(() => ({}));
       if (!resp.ok || !data.success) {
         throw new Error(data.error || 'Failed to update accommodation availability.');
       }
@@ -25024,16 +25168,23 @@ window.adminApproveAllMenuDishes = adminApproveAllMenuDishes;
       svc.isAvailable = anyAvailable;
       if (data.service && data.service.status) svc.status = data.service.status;
 
-      if (window.db && window.updateDoc && window.doc) {
+      if (window.db && window.doc && (window.setDoc || window.updateDoc)) {
         try {
-          await window.updateDoc(window.doc(window.db, "services", String(svc.id)), {
+          const fsRoomPatch = {
             availableRooms: currentAccRoomsData,
             availabilityDate: date,
             isAvailable: anyAvailable,
             updatedAt: window.serverTimestamp ? window.serverTimestamp() : new Date().toISOString()
-          });
+          };
+          await window.raceFirestoreWrite(
+            window.setDoc
+              ? window.setDoc(window.doc(window.db, "services", String(svc.id)), fsRoomPatch, { merge: true })
+              : window.updateDoc(window.doc(window.db, "services", String(svc.id)), fsRoomPatch),
+            5000
+          );
         } catch(fsErr) {}
       }
+      if (typeof rememberBackendService === 'function') rememberBackendService(svc);
 
       closeAccommodationAvailabilityModal();
       renderTables();
@@ -25227,12 +25378,9 @@ window.adminApproveAllMenuDishes = adminApproveAllMenuDishes;
     const anyAvailable = currentTransFleetData.some(v => v.isAvailable);
 
     try {
-      const headers = (typeof getProviderAuthHeaders === 'function')
-        ? await getProviderAuthHeaders({ 'Content-Type': 'application/json' })
-        : { 'Content-Type': 'application/json' };
-      const resp = await fetch(`/api/provider/services/${encodeURIComponent(svc.id)}/transport-availability`, {
+      const resp = await fetchWithAuthRetry(`/api/provider/services/${encodeURIComponent(svc.id)}/transport-availability`, {
         method: 'PUT',
-        headers,
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           date: date,
           availableFleet: currentTransFleetData,
@@ -25243,15 +25391,17 @@ window.adminApproveAllMenuDishes = adminApproveAllMenuDishes;
             place: svc.place,
             price: svc.price,
             currency: svc.currency || 'USD',
-            providerId: svc.providerId,
-            providerEmail: svc.providerEmail,
+            providerId: svc.providerId || svc.ownerId,
+            ownerId: svc.ownerId || svc.providerId,
+            providerEmail: svc.providerEmail || svc.ownerEmail,
+            ownerEmail: svc.ownerEmail || svc.providerEmail,
             providerName: svc.providerName,
             status: svc.status
           }
         })
       });
 
-      const data = await resp.json();
+      const data = await resp.json().catch(() => ({}));
       if (!resp.ok || !data.success) {
         throw new Error(data.error || 'Failed to update transport fleet availability.');
       }
@@ -25261,16 +25411,23 @@ window.adminApproveAllMenuDishes = adminApproveAllMenuDishes;
       svc.isAvailable = anyAvailable;
       if (data.service && data.service.status) svc.status = data.service.status;
 
-      if (window.db && window.updateDoc && window.doc) {
+      if (window.db && window.doc && (window.setDoc || window.updateDoc)) {
         try {
-          await window.updateDoc(window.doc(window.db, "services", String(svc.id)), {
+          const fsFleetPatch = {
             availableFleet: currentTransFleetData,
             availabilityDate: date,
             isAvailable: anyAvailable,
             updatedAt: window.serverTimestamp ? window.serverTimestamp() : new Date().toISOString()
-          });
+          };
+          await window.raceFirestoreWrite(
+            window.setDoc
+              ? window.setDoc(window.doc(window.db, "services", String(svc.id)), fsFleetPatch, { merge: true })
+              : window.updateDoc(window.doc(window.db, "services", String(svc.id)), fsFleetPatch),
+            5000
+          );
         } catch(fsErr) {}
       }
+      if (typeof rememberBackendService === 'function') rememberBackendService(svc);
 
       closeTransportAvailabilityModal();
       renderTables();

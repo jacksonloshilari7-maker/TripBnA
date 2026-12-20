@@ -459,7 +459,7 @@ async function hydrateServicesFromFirestoreRest(force = false) {
       let pages = 0;
       do {
         const url = `https://firestore.googleapis.com/v1/projects/tripbna/databases/(default)/documents/services?pageSize=100${pageToken ? '&pageToken=' + encodeURIComponent(pageToken) : ''}`;
-        const resp = await fetch(url, { signal: AbortSignal.timeout(7500) });
+        const resp = await fetch(url, { signal: AbortSignal.timeout(12000) });
         if (!resp.ok) {
           console.warn(`Firestore REST list notice (${resp.status})`);
           break;
@@ -715,40 +715,67 @@ function parseFirestoreDoc(fsDoc, fallbackId) {
   return parsed;
 }
 
-async function syncServiceToFirestoreRest(serviceObj, bearerToken) {
+async function syncServiceToFirestoreRest(serviceObj, bearerToken, fieldPaths = null) {
   if (!serviceObj || !serviceObj.id || !bearerToken) return false;
-  try {
-    const docId = String(serviceObj.id);
-    const sanitized = sanitizeServiceObject(serviceObj);
-    const cleanPayload = {};
+  const docId = String(serviceObj.id);
+  const sanitized = sanitizeServiceObject(serviceObj);
+  const useMask = Array.isArray(fieldPaths) && fieldPaths.length > 0;
+  const fields = {};
+
+  if (useMask) {
+    for (const fp of fieldPaths) {
+      if (!fp || fp === 'id') continue;
+      if (Object.prototype.hasOwnProperty.call(sanitized, fp) && sanitized[fp] !== undefined) {
+        fields[fp] = toFirestoreValue(sanitized[fp]);
+      } else {
+        fields[fp] = { nullValue: null };
+      }
+    }
+  } else {
     for (const [k, v] of Object.entries(sanitized)) {
       if (k === 'id' || v === undefined) continue;
-      cleanPayload[k] = v;
-    }
-    const fields = {};
-    for (const [k, v] of Object.entries(cleanPayload)) {
       fields[k] = toFirestoreValue(v);
     }
-    const url = `https://firestore.googleapis.com/v1/projects/tripbna/databases/(default)/documents/services/${encodeURIComponent(docId)}`;
-    const resp = await fetch(url, {
-      method: 'PATCH',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${bearerToken}`
-      },
-      body: JSON.stringify({ fields }),
-      signal: AbortSignal.timeout(4500)
-    });
-    if (!resp.ok) {
+  }
+
+  const baseUrl = `https://firestore.googleapis.com/v1/projects/tripbna/databases/(default)/documents/services/${encodeURIComponent(docId)}`;
+  const maskQuery = useMask
+    ? '?' + fieldPaths.filter(fp => fp && fp !== 'id').map(fp => `updateMask.fieldPaths=${encodeURIComponent(fp)}`).join('&')
+    : '';
+  const url = baseUrl + maskQuery;
+  const bodyStr = JSON.stringify({ fields });
+  const timeoutMs = useMask ? 8000 : 12000;
+
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const resp = await fetch(url, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${bearerToken}`
+        },
+        body: bodyStr,
+        signal: AbortSignal.timeout(timeoutMs)
+      });
+      if (resp.ok) return true;
+      if ((resp.status === 429 || resp.status >= 500) && attempt < 2) {
+        await new Promise(r => setTimeout(r, 350));
+        continue;
+      }
       const errText = await resp.text().catch(() => '');
       console.warn(`Firestore REST PATCH notice (${resp.status}) for ${docId}:`, errText.slice(0, 300));
       return false;
+    } catch (err) {
+      const isTimeoutOrAbort = err?.name === 'TimeoutError' || err?.name === 'AbortError' || /timeout|aborted/i.test(String(err?.message || ''));
+      if (isTimeoutOrAbort && attempt < 2) {
+        await new Promise(r => setTimeout(r, 350));
+        continue;
+      }
+      console.warn(`Firestore REST sync notice for ${docId} (${isTimeoutOrAbort ? 'timeout after retry' : (err?.message || err)})`);
+      return false;
     }
-    return true;
-  } catch (err) {
-    console.warn('Firestore REST sync exception:', err?.message || err);
-    return false;
   }
+  return false;
 }
 
 async function deleteServiceFromFirestoreRest(docId, bearerToken) {
@@ -857,7 +884,7 @@ app.put('/api/provider/services/:id', async (req, res) => {
         const bearerToken = getBearerToken(req);
         const fsResp = await fetch(`https://firestore.googleapis.com/v1/projects/tripbna/databases/(default)/documents/services/${encodeURIComponent(id)}`, {
           headers: bearerToken ? { 'Authorization': `Bearer ${bearerToken}` } : {},
-          signal: AbortSignal.timeout(4000)
+          signal: AbortSignal.timeout(8000)
         });
         if (fsResp.ok) {
           const fsDoc = await fsResp.json();
@@ -1063,7 +1090,10 @@ app.put('/api/provider/services/:id/menu', async (req, res) => {
     services[idx] = svc;
     await saveServicesData(services);
     const bearerToken = getBearerToken(req);
-    await raceWithTimeout(syncServiceToFirestoreRest(svc, bearerToken), 800);
+    await raceWithTimeout(
+      syncServiceToFirestoreRest(svc, bearerToken, ['dailyMenu', 'todayMenu', 'menu', 'currency', 'currentMenuDate', 'menuUpdatedAt', 'status']),
+      2500
+    );
 
     return res.json({
       success: true,
@@ -1183,7 +1213,10 @@ app.put('/api/provider/services/:id/accommodation-availability', async (req, res
     services[idx] = svc;
     await saveServicesData(services);
     const bearerToken = getBearerToken(req);
-    await raceWithTimeout(syncServiceToFirestoreRest(svc, bearerToken), 800);
+    await raceWithTimeout(
+      syncServiceToFirestoreRest(svc, bearerToken, ['availableRooms', 'isAvailable', 'vacancyReason', 'currency', 'availabilityDate', 'availabilityUpdatedAt', 'status']),
+      2500
+    );
 
     return res.json({
       success: true,
@@ -1237,7 +1270,10 @@ app.put('/api/provider/services/:id/transport-availability', async (req, res) =>
     services[idx] = svc;
     await saveServicesData(services);
     const bearerToken = getBearerToken(req);
-    await raceWithTimeout(syncServiceToFirestoreRest(svc, bearerToken), 800);
+    await raceWithTimeout(
+      syncServiceToFirestoreRest(svc, bearerToken, ['availableFleet', 'isAvailable', 'currency', 'availabilityDate', 'availabilityUpdatedAt', 'status']),
+      2500
+    );
 
     return res.json({
       success: true,
@@ -1275,7 +1311,7 @@ app.post('/api/admin/services/:id/approve', async (req, res) => {
         const bearerToken = getBearerToken(req);
         const fsResp = await fetch(`https://firestore.googleapis.com/v1/projects/tripbna/databases/(default)/documents/services/${encodeURIComponent(id)}`, {
           headers: bearerToken ? { 'Authorization': `Bearer ${bearerToken}` } : {},
-          signal: AbortSignal.timeout(4000)
+          signal: AbortSignal.timeout(8000)
         });
         if (fsResp.ok) {
           const fsDoc = await fsResp.json();
@@ -1303,7 +1339,10 @@ app.post('/api/admin/services/:id/approve', async (req, res) => {
     await saveServicesData(services);
     if (!firestoreSynced) {
       const bearerToken = getBearerToken(req);
-      await raceWithTimeout(syncServiceToFirestoreRest(services[idx], bearerToken), 1500);
+      await raceWithTimeout(
+        syncServiceToFirestoreRest(services[idx], bearerToken, ['status', 'approvedAt', 'updatedAt', 'approvedBy', 'createdByAdminExplicitly', 'rejectionReason']),
+        2500
+      );
     }
 
     return res.json({ success: true, message: `Service "${services[idx].name}" is now Approved and live!`, service: services[idx] });
@@ -1337,7 +1376,7 @@ app.post('/api/admin/services/:id/reject', async (req, res) => {
         const bearerToken = getBearerToken(req);
         const fsResp = await fetch(`https://firestore.googleapis.com/v1/projects/tripbna/databases/(default)/documents/services/${encodeURIComponent(id)}`, {
           headers: bearerToken ? { 'Authorization': `Bearer ${bearerToken}` } : {},
-          signal: AbortSignal.timeout(4000)
+          signal: AbortSignal.timeout(8000)
         });
         if (fsResp.ok) {
           const fsDoc = await fsResp.json();
@@ -1368,7 +1407,10 @@ app.post('/api/admin/services/:id/reject', async (req, res) => {
     await saveServicesData(services);
     if (!firestoreSynced) {
       const bearerToken = getBearerToken(req);
-      await raceWithTimeout(syncServiceToFirestoreRest(services[idx], bearerToken), 1500);
+      const rejectMask = status === 'Suspended'
+        ? ['status', 'suspensionReason', 'rejectedAt', 'updatedAt', 'reviewedBy']
+        : ['status', 'rejectionReason', 'rejectedAt', 'updatedAt', 'reviewedBy'];
+      await raceWithTimeout(syncServiceToFirestoreRest(services[idx], bearerToken, rejectMask), 2500);
     }
 
     return res.json({ success: true, message: `Service "${services[idx].name}" marked as ${status}.`, service: services[idx] });
