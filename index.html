@@ -11023,6 +11023,87 @@ Last Updated: April 2026 | Version 2.0 | TripBnA Platform Policies
     }
     window.buildSafeServiceSnapshot = buildSafeServiceSnapshot;
 
+    function toFirestoreRestValueClient(val) {
+      if (val === null || val === undefined) return { nullValue: null };
+      if (typeof val === 'boolean') return { booleanValue: val };
+      if (typeof val === 'number') {
+        if (!Number.isFinite(val)) return { doubleValue: 0 };
+        return Number.isInteger(val) ? { integerValue: String(val) } : { doubleValue: val };
+      }
+      if (typeof val === 'string') return { stringValue: val };
+      if (Array.isArray(val)) {
+        return { arrayValue: { values: val.map(v => toFirestoreRestValueClient(v)) } };
+      }
+      if (typeof val === 'object') {
+        const fields = {};
+        for (const [k, v] of Object.entries(val)) {
+          if (v !== undefined && typeof v !== 'function') fields[k] = toFirestoreRestValueClient(v);
+        }
+        return { mapValue: { fields } };
+      }
+      return { stringValue: String(val) };
+    }
+
+    async function saveServiceToFirestoreRestClient(docId, payloadObj, fieldPaths = null) {
+      if (!docId || !payloadObj || typeof payloadObj !== 'object') {
+        return { ok: false, status: 0, error: 'Missing service data' };
+      }
+      const safeDoc = buildSafeServiceSnapshot({ ...payloadObj, id: String(docId) }) || {};
+      const useMask = Array.isArray(fieldPaths) && fieldPaths.length > 0;
+      const fields = {};
+      if (useMask) {
+        for (const fp of fieldPaths) {
+          if (!fp || fp === 'id') continue;
+          if (Object.prototype.hasOwnProperty.call(safeDoc, fp) && safeDoc[fp] !== undefined) {
+            fields[fp] = toFirestoreRestValueClient(safeDoc[fp]);
+          } else {
+            fields[fp] = { nullValue: null };
+          }
+        }
+      } else {
+        for (const [k, v] of Object.entries(safeDoc)) {
+          if (k === 'id' || v === undefined) continue;
+          fields[k] = toFirestoreRestValueClient(v);
+        }
+      }
+
+      const baseUrl = `https://firestore.googleapis.com/v1/projects/tripbna/databases/(default)/documents/services/${encodeURIComponent(String(docId))}`;
+      const maskQuery = useMask
+        ? '?' + fieldPaths.filter(fp => fp && fp !== 'id').map(fp => `updateMask.fieldPaths=${encodeURIComponent(fp)}`).join('&')
+        : '';
+      const url = baseUrl + maskQuery;
+      const bodyStr = JSON.stringify({ fields });
+
+      const attempt = async (forceRefresh) => {
+        const headers = { 'Content-Type': 'application/json' };
+        if (typeof getAuthBearerToken === 'function') {
+          const tok = await getAuthBearerToken(forceRefresh);
+          if (tok) headers['Authorization'] = `Bearer ${tok}`;
+        }
+        const fetchOpts = { method: 'PATCH', headers, body: bodyStr };
+        if (typeof AbortSignal !== 'undefined' && AbortSignal.timeout) {
+          fetchOpts.signal = AbortSignal.timeout(10000);
+        }
+        return fetch(url, fetchOpts);
+      };
+
+      try {
+        let resp = await attempt(false);
+        if (resp.status === 401 || resp.status === 403) {
+          resp = await attempt(true);
+        }
+        if (resp.ok) return { ok: true, status: resp.status, error: '' };
+        const errJson = await resp.json().catch(() => null);
+        const errMsg = errJson?.error?.message || `Firestore HTTP ${resp.status}`;
+        console.warn('Direct Firestore REST write notice:', resp.status, errMsg);
+        return { ok: false, status: resp.status, error: errMsg };
+      } catch (err) {
+        console.warn('Direct Firestore REST write exception:', err?.message || err);
+        return { ok: false, status: 0, error: err?.message || 'Network error' };
+      }
+    }
+    window.saveServiceToFirestoreRestClient = saveServiceToFirestoreRestClient;
+
     var initialCachedApproved = loadApprovedServicesFromLocalCache();
     var services = initialCachedApproved.slice();
     var initialDefaultServices = [];
@@ -14348,6 +14429,16 @@ Last Updated: April 2026 | Version 2.0 | TripBnA Platform Policies
 
           await Promise.allSettled([fsPromise, backendPromise]);
 
+          if (!firestoreUpdateOk && !backendUpdateOk && typeof saveServiceToFirestoreRestClient === 'function') {
+            const restRes = await saveServiceToFirestoreRestClient(String(currentEditingServiceId), cleanUpdatePayload);
+            if (restRes && restRes.ok) {
+              firestoreUpdateOk = true;
+            } else if (restRes && restRes.error) {
+              if (restRes.status === 401) authExpired = true;
+              backendErrMsg = backendErrMsg && !/404/.test(backendErrMsg) ? `${backendErrMsg}; ${restRes.error}` : restRes.error;
+            }
+          }
+
           if (!firestoreUpdateOk && !backendUpdateOk) {
             const msg = authExpired
               ? "🔒 Session expired. Please sign in again and retry saving changes."
@@ -14439,6 +14530,16 @@ Last Updated: April 2026 | Version 2.0 | TripBnA Platform Policies
           })();
 
           await Promise.allSettled([fsPromise, backendPromise]);
+
+          if (!firestoreCreateOk && !backendCreateOk && typeof saveServiceToFirestoreRestClient === 'function') {
+            const restRes = await saveServiceToFirestoreRestClient(String(cleanCreatePayload.id), cleanCreatePayload);
+            if (restRes && restRes.ok) {
+              firestoreCreateOk = true;
+            } else if (restRes && restRes.error) {
+              if (restRes.status === 401) authExpired = true;
+              backendErrMsg = backendErrMsg && !/404/.test(backendErrMsg) ? `${backendErrMsg}; ${restRes.error}` : restRes.error;
+            }
+          }
 
           if (!firestoreCreateOk && !backendCreateOk) {
             const msg = authExpired
@@ -19882,6 +19983,19 @@ Last Updated: April 2026 | Version 2.0 | TripBnA Platform Policies
 
       await Promise.allSettled([fsPromise, apiPromise]);
 
+      if (!firestoreOk && !backendOk && typeof saveServiceToFirestoreRestClient === 'function') {
+        const restRes = await saveServiceToFirestoreRestClient(
+          String(id),
+          { ...(svcSnapshot || {}), ...approvePatch, rejectionReason: null },
+          ['status', 'approvedAt', 'updatedAt', 'approvedBy', 'createdByAdminExplicitly', 'rejectionReason']
+        );
+        if (restRes && restRes.ok) {
+          firestoreOk = true;
+        } else if (restRes && restRes.status === 401) {
+          authExpired = true;
+        }
+      }
+
       if (!firestoreOk && !backendOk) {
         showToast(authExpired ? "🔒 Session expired. Please sign in again and retry." : "❌ Could not approve service. Please sign in again and retry.");
         if (authExpired && typeof openModal === 'function') openModal('loginModal');
@@ -24883,31 +24997,38 @@ window.adminApproveAllMenuDishes = adminApproveAllMenuDishes;
       const date = currentFdmDate || new Date().toISOString().split('T')[0];
 
       try {
-        const resp = await fetchWithAuthRetry(`/api/provider/services/${encodeURIComponent(svc.id)}/menu`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            date: date,
-            menu: currentFdmMenuData,
-            serviceSnapshot: {
-              name: svc.name,
-              type: svc.type,
-              place: svc.place,
-              price: svc.price,
-              currency: svc.currency || 'USD',
-              providerId: svc.providerId || svc.ownerId,
-              ownerId: svc.ownerId || svc.providerId,
-              providerEmail: svc.providerEmail || svc.ownerEmail,
-              ownerEmail: svc.ownerEmail || svc.providerEmail,
-              providerName: svc.providerName,
-              status: svc.status
-            }
-          })
-        });
-
-        const data = await resp.json().catch(() => ({}));
-        if (!resp.ok || !data.success) {
-          throw new Error(data.error || 'Backend rejected menu update (Ownership verification failed).');
+        let backendOk = false;
+        let data = {};
+        let backendErr = '';
+        try {
+          const resp = await fetchWithAuthRetry(`/api/provider/services/${encodeURIComponent(svc.id)}/menu`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              date: date,
+              menu: currentFdmMenuData,
+              serviceSnapshot: {
+                name: svc.name,
+                type: svc.type,
+                place: svc.place,
+                price: svc.price,
+                currency: svc.currency || 'USD',
+                providerId: svc.providerId || svc.ownerId,
+                ownerId: svc.ownerId || svc.providerId,
+                providerEmail: svc.providerEmail || svc.ownerEmail,
+                ownerEmail: svc.ownerEmail || svc.providerEmail,
+                providerName: svc.providerName,
+                status: svc.status
+              }
+            })
+          });
+          data = await resp.json().catch(() => ({}));
+          if (resp.ok && data.success) backendOk = true;
+          else if (resp.status === 403) throw new Error(data.error || 'Access Denied: Ownership verification failed.');
+          else backendErr = data.error || `HTTP ${resp.status}`;
+        } catch(apiErr) {
+          if (/Access Denied|Ownership verification/i.test(String(apiErr?.message || ''))) throw apiErr;
+          backendErr = apiErr?.message || 'Network error';
         }
 
         const preservedStatus = (data.service && data.service.status) ? data.service.status : (svc.status || 'Pending');
@@ -24922,6 +25043,8 @@ window.adminApproveAllMenuDishes = adminApproveAllMenuDishes;
           localStorage.setItem(menuStorageKey(svc.id), JSON.stringify(currentFdmMenuData));
         } catch(e) {}
 
+        let fsOk = false;
+        const nowIso = new Date().toISOString();
         if (window.db && window.doc && (window.setDoc || window.updateDoc)) {
           try {
             const fsMenuPatch = {
@@ -24929,7 +25052,7 @@ window.adminApproveAllMenuDishes = adminApproveAllMenuDishes;
               dailyMenu: svc.dailyMenu,
               currentMenuDate: date,
               menu: currentFdmMenuData,
-              updatedAt: window.serverTimestamp ? window.serverTimestamp() : new Date().toISOString()
+              updatedAt: window.serverTimestamp ? window.serverTimestamp() : nowIso
             };
             await window.raceFirestoreWrite(
               window.setDoc
@@ -24937,9 +25060,22 @@ window.adminApproveAllMenuDishes = adminApproveAllMenuDishes;
                 : window.updateDoc(window.doc(window.db, "services", String(svc.id)), fsMenuPatch),
               5000
             );
+            fsOk = true;
           } catch(fsErr) {
             console.warn("Firestore menu sync notice:", fsErr);
           }
+        }
+        if (!backendOk && !fsOk && typeof saveServiceToFirestoreRestClient === 'function') {
+          const restRes = await saveServiceToFirestoreRestClient(
+            String(svc.id),
+            { todayMenu: currentFdmMenuData, dailyMenu: svc.dailyMenu, currentMenuDate: date, menu: currentFdmMenuData, updatedAt: nowIso },
+            ['todayMenu', 'dailyMenu', 'currentMenuDate', 'menu', 'updatedAt']
+          );
+          if (restRes && restRes.ok) fsOk = true;
+          else if (restRes && restRes.error) backendErr = restRes.error;
+        }
+        if (!backendOk && !fsOk) {
+          throw new Error(backendErr || 'Could not save daily menu to Cloud.');
         }
         if (typeof rememberBackendService === 'function') rememberBackendService(svc);
 
@@ -25135,32 +25271,39 @@ window.adminApproveAllMenuDishes = adminApproveAllMenuDishes;
     const anyAvailable = currentAccRoomsData.some(r => r.isAvailable && r.availableUnits > 0);
 
     try {
-      const resp = await fetchWithAuthRetry(`/api/provider/services/${encodeURIComponent(svc.id)}/accommodation-availability`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          date: date,
-          availableRooms: currentAccRoomsData,
-          isAvailable: anyAvailable,
-          serviceSnapshot: {
-            name: svc.name,
-            type: svc.type,
-            place: svc.place,
-            price: svc.price,
-            currency: svc.currency || 'USD',
-            providerId: svc.providerId || svc.ownerId,
-            ownerId: svc.ownerId || svc.providerId,
-            providerEmail: svc.providerEmail || svc.ownerEmail,
-            ownerEmail: svc.ownerEmail || svc.providerEmail,
-            providerName: svc.providerName,
-            status: svc.status
-          }
-        })
-      });
-
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok || !data.success) {
-        throw new Error(data.error || 'Failed to update accommodation availability.');
+      let backendOk = false;
+      let data = {};
+      let backendErr = '';
+      try {
+        const resp = await fetchWithAuthRetry(`/api/provider/services/${encodeURIComponent(svc.id)}/accommodation-availability`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            date: date,
+            availableRooms: currentAccRoomsData,
+            isAvailable: anyAvailable,
+            serviceSnapshot: {
+              name: svc.name,
+              type: svc.type,
+              place: svc.place,
+              price: svc.price,
+              currency: svc.currency || 'USD',
+              providerId: svc.providerId || svc.ownerId,
+              ownerId: svc.ownerId || svc.providerId,
+              providerEmail: svc.providerEmail || svc.ownerEmail,
+              ownerEmail: svc.ownerEmail || svc.providerEmail,
+              providerName: svc.providerName,
+              status: svc.status
+            }
+          })
+        });
+        data = await resp.json().catch(() => ({}));
+        if (resp.ok && data.success) backendOk = true;
+        else if (resp.status === 403) throw new Error(data.error || 'Access Denied: You do not own this accommodation service.');
+        else backendErr = data.error || `HTTP ${resp.status}`;
+      } catch(apiErr) {
+        if (/Access Denied|do not own/i.test(String(apiErr?.message || ''))) throw apiErr;
+        backendErr = apiErr?.message || 'Network error';
       }
 
       svc.availableRooms = currentAccRoomsData;
@@ -25168,13 +25311,15 @@ window.adminApproveAllMenuDishes = adminApproveAllMenuDishes;
       svc.isAvailable = anyAvailable;
       if (data.service && data.service.status) svc.status = data.service.status;
 
+      let fsOk = false;
+      const nowIso = new Date().toISOString();
       if (window.db && window.doc && (window.setDoc || window.updateDoc)) {
         try {
           const fsRoomPatch = {
             availableRooms: currentAccRoomsData,
             availabilityDate: date,
             isAvailable: anyAvailable,
-            updatedAt: window.serverTimestamp ? window.serverTimestamp() : new Date().toISOString()
+            updatedAt: window.serverTimestamp ? window.serverTimestamp() : nowIso
           };
           await window.raceFirestoreWrite(
             window.setDoc
@@ -25182,7 +25327,20 @@ window.adminApproveAllMenuDishes = adminApproveAllMenuDishes;
               : window.updateDoc(window.doc(window.db, "services", String(svc.id)), fsRoomPatch),
             5000
           );
+          fsOk = true;
         } catch(fsErr) {}
+      }
+      if (!backendOk && !fsOk && typeof saveServiceToFirestoreRestClient === 'function') {
+        const restRes = await saveServiceToFirestoreRestClient(
+          String(svc.id),
+          { availableRooms: currentAccRoomsData, availabilityDate: date, isAvailable: anyAvailable, updatedAt: nowIso },
+          ['availableRooms', 'availabilityDate', 'isAvailable', 'updatedAt']
+        );
+        if (restRes && restRes.ok) fsOk = true;
+        else if (restRes && restRes.error) backendErr = restRes.error;
+      }
+      if (!backendOk && !fsOk) {
+        throw new Error(backendErr || 'Could not save room availability to Cloud.');
       }
       if (typeof rememberBackendService === 'function') rememberBackendService(svc);
 
@@ -25378,32 +25536,39 @@ window.adminApproveAllMenuDishes = adminApproveAllMenuDishes;
     const anyAvailable = currentTransFleetData.some(v => v.isAvailable);
 
     try {
-      const resp = await fetchWithAuthRetry(`/api/provider/services/${encodeURIComponent(svc.id)}/transport-availability`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          date: date,
-          availableFleet: currentTransFleetData,
-          isAvailable: anyAvailable,
-          serviceSnapshot: {
-            name: svc.name,
-            type: svc.type,
-            place: svc.place,
-            price: svc.price,
-            currency: svc.currency || 'USD',
-            providerId: svc.providerId || svc.ownerId,
-            ownerId: svc.ownerId || svc.providerId,
-            providerEmail: svc.providerEmail || svc.ownerEmail,
-            ownerEmail: svc.ownerEmail || svc.providerEmail,
-            providerName: svc.providerName,
-            status: svc.status
-          }
-        })
-      });
-
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok || !data.success) {
-        throw new Error(data.error || 'Failed to update transport fleet availability.');
+      let backendOk = false;
+      let data = {};
+      let backendErr = '';
+      try {
+        const resp = await fetchWithAuthRetry(`/api/provider/services/${encodeURIComponent(svc.id)}/transport-availability`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            date: date,
+            availableFleet: currentTransFleetData,
+            isAvailable: anyAvailable,
+            serviceSnapshot: {
+              name: svc.name,
+              type: svc.type,
+              place: svc.place,
+              price: svc.price,
+              currency: svc.currency || 'USD',
+              providerId: svc.providerId || svc.ownerId,
+              ownerId: svc.ownerId || svc.providerId,
+              providerEmail: svc.providerEmail || svc.ownerEmail,
+              ownerEmail: svc.ownerEmail || svc.providerEmail,
+              providerName: svc.providerName,
+              status: svc.status
+            }
+          })
+        });
+        data = await resp.json().catch(() => ({}));
+        if (resp.ok && data.success) backendOk = true;
+        else if (resp.status === 403) throw new Error(data.error || 'Access Denied: You do not own this transport service.');
+        else backendErr = data.error || `HTTP ${resp.status}`;
+      } catch(apiErr) {
+        if (/Access Denied|do not own/i.test(String(apiErr?.message || ''))) throw apiErr;
+        backendErr = apiErr?.message || 'Network error';
       }
 
       svc.availableFleet = currentTransFleetData;
@@ -25411,13 +25576,15 @@ window.adminApproveAllMenuDishes = adminApproveAllMenuDishes;
       svc.isAvailable = anyAvailable;
       if (data.service && data.service.status) svc.status = data.service.status;
 
+      let fsOk = false;
+      const nowIso = new Date().toISOString();
       if (window.db && window.doc && (window.setDoc || window.updateDoc)) {
         try {
           const fsFleetPatch = {
             availableFleet: currentTransFleetData,
             availabilityDate: date,
             isAvailable: anyAvailable,
-            updatedAt: window.serverTimestamp ? window.serverTimestamp() : new Date().toISOString()
+            updatedAt: window.serverTimestamp ? window.serverTimestamp() : nowIso
           };
           await window.raceFirestoreWrite(
             window.setDoc
@@ -25425,7 +25592,20 @@ window.adminApproveAllMenuDishes = adminApproveAllMenuDishes;
               : window.updateDoc(window.doc(window.db, "services", String(svc.id)), fsFleetPatch),
             5000
           );
+          fsOk = true;
         } catch(fsErr) {}
+      }
+      if (!backendOk && !fsOk && typeof saveServiceToFirestoreRestClient === 'function') {
+        const restRes = await saveServiceToFirestoreRestClient(
+          String(svc.id),
+          { availableFleet: currentTransFleetData, availabilityDate: date, isAvailable: anyAvailable, updatedAt: nowIso },
+          ['availableFleet', 'availabilityDate', 'isAvailable', 'updatedAt']
+        );
+        if (restRes && restRes.ok) fsOk = true;
+        else if (restRes && restRes.error) backendErr = restRes.error;
+      }
+      if (!backendOk && !fsOk) {
+        throw new Error(backendErr || 'Could not save transport availability to Cloud.');
       }
       if (typeof rememberBackendService === 'function') rememberBackendService(svc);
 
