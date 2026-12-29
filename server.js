@@ -425,13 +425,43 @@ function getSvcTimeMs(svc) {
   return Number.isFinite(ms) ? ms : 0;
 }
 
+function isCompleteServiceRecord(s) {
+  return Boolean(s && typeof s === 'object' && String(s.name || '').trim() && String(s.type || '').trim());
+}
+
+function mergeServicePreservingCoreFields(older, newer, idStr) {
+  const merged = { ...(older || {}), ...(newer || {}), id: String(idStr) };
+  const textCoreFields = ['name', 'type', 'place', 'providerId', 'providerEmail', 'phone'];
+  for (const field of textCoreFields) {
+    const newVal = newer && newer[field];
+    const oldVal = older && older[field];
+    if ((!newVal || !String(newVal).trim()) && oldVal && String(oldVal).trim()) {
+      merged[field] = oldVal;
+    }
+  }
+  if ((merged.price === undefined || merged.price === null || merged.price === '') &&
+      older && older.price !== undefined && older.price !== null && older.price !== '') {
+    merged.price = older.price;
+  }
+  for (const arrField of ['images', 'videos']) {
+    const newArr = Array.isArray(newer?.[arrField]) ? newer[arrField].filter(Boolean) : [];
+    const oldArr = Array.isArray(older?.[arrField]) ? older[arrField].filter(Boolean) : [];
+    if (newArr.length === 0 && oldArr.length > 0) {
+      merged[arrField] = oldArr;
+    }
+  }
+  return merged;
+}
+
 function mergeHydratedServices(localList = [], cloudList = []) {
   const map = new Map();
   for (const item of localList) {
     if (!item || !item.id) continue;
     const idStr = String(item.id);
     if (deletedServiceIds.has(idStr)) continue;
-    map.set(idStr, sanitizeServiceObject({ ...item, id: idStr }));
+    const clean = sanitizeServiceObject({ ...item, id: idStr });
+    if (!isCompleteServiceRecord(clean)) continue;
+    map.set(idStr, clean);
   }
   for (const item of cloudList) {
     if (!item || !item.id) continue;
@@ -440,11 +470,12 @@ function mergeHydratedServices(localList = [], cloudList = []) {
     const clean = sanitizeServiceObject({ ...item, id: idStr });
     const existing = map.get(idStr);
     if (!existing) {
+      if (!isCompleteServiceRecord(clean)) continue;
       map.set(idStr, clean);
     } else if (getSvcTimeMs(clean) >= getSvcTimeMs(existing)) {
-      map.set(idStr, { ...existing, ...clean, id: idStr });
+      map.set(idStr, mergeServicePreservingCoreFields(existing, clean, idStr));
     } else {
-      map.set(idStr, { ...clean, ...existing, id: idStr });
+      map.set(idStr, mergeServicePreservingCoreFields(clean, existing, idStr));
     }
   }
   return Array.from(map.values());
@@ -623,9 +654,10 @@ app.get('/api/provider/services', async (req, res) => {
     const { status, type, pillar } = req.query;
     const services = await loadServicesData();
 
-    let filtered = authUser.isAdmin
+    let filtered = (authUser.isAdmin
       ? services
-      : services.filter(s => isServiceOwnedByUser(s, authUser));
+      : services.filter(s => isServiceOwnedByUser(s, authUser)))
+      .filter(isCompleteServiceRecord);
 
     if (status) {
       filtered = filtered.filter(s => String(s.status).toLowerCase() === String(status).toLowerCase());
@@ -648,7 +680,7 @@ app.get('/api/services/public', async (req, res) => {
   try {
     const { type, place } = req.query;
     const services = await loadServicesData();
-    let approved = services.filter(s => String(s.status).toLowerCase() === 'approved');
+    let approved = services.filter(s => isCompleteServiceRecord(s) && String(s.status).toLowerCase() === 'approved');
 
     if (type && type !== 'all') {
       approved = approved.filter(s => String(s.type).toLowerCase() === String(type).toLowerCase());
@@ -719,61 +751,86 @@ async function syncServiceToFirestoreRest(serviceObj, bearerToken, fieldPaths = 
   if (!serviceObj || !serviceObj.id || !bearerToken) return false;
   const docId = String(serviceObj.id);
   const sanitized = sanitizeServiceObject(serviceObj);
-  const useMask = Array.isArray(fieldPaths) && fieldPaths.length > 0;
-  const fields = {};
-
-  if (useMask) {
-    for (const fp of fieldPaths) {
-      if (!fp || fp === 'id') continue;
-      if (Object.prototype.hasOwnProperty.call(sanitized, fp) && sanitized[fp] !== undefined) {
-        fields[fp] = toFirestoreValue(sanitized[fp]);
-      } else {
-        fields[fp] = { nullValue: null };
-      }
-    }
-  } else {
-    for (const [k, v] of Object.entries(sanitized)) {
-      if (k === 'id' || v === undefined) continue;
-      fields[k] = toFirestoreValue(v);
-    }
+  if (!isCompleteServiceRecord(sanitized)) {
+    console.warn(`Firestore REST sync skipped for incomplete service stub ${docId}`);
+    return false;
   }
 
   const baseUrl = `https://firestore.googleapis.com/v1/projects/tripbna/databases/(default)/documents/services/${encodeURIComponent(docId)}`;
-  const maskQuery = useMask
-    ? '?' + fieldPaths.filter(fp => fp && fp !== 'id').map(fp => `updateMask.fieldPaths=${encodeURIComponent(fp)}`).join('&')
-    : '';
-  const url = baseUrl + maskQuery;
-  const bodyStr = JSON.stringify({ fields });
-  const timeoutMs = useMask ? 8000 : 12000;
 
-  for (let attempt = 1; attempt <= 2; attempt++) {
-    try {
-      const resp = await fetch(url, {
-        method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${bearerToken}`
-        },
-        body: bodyStr,
-        signal: AbortSignal.timeout(timeoutMs)
-      });
-      if (resp.ok) return true;
-      if ((resp.status === 429 || resp.status >= 500) && attempt < 2) {
-        await new Promise(r => setTimeout(r, 350));
-        continue;
+  const sendPatch = async (useMask) => {
+    const fields = {};
+    if (useMask) {
+      for (const fp of fieldPaths) {
+        if (!fp || fp === 'id') continue;
+        if (Object.prototype.hasOwnProperty.call(sanitized, fp) && sanitized[fp] !== undefined) {
+          fields[fp] = toFirestoreValue(sanitized[fp]);
+        } else {
+          fields[fp] = { nullValue: null };
+        }
       }
-      const errText = await resp.text().catch(() => '');
-      console.warn(`Firestore REST PATCH notice (${resp.status}) for ${docId}:`, errText.slice(0, 300));
-      return false;
-    } catch (err) {
-      const isTimeoutOrAbort = err?.name === 'TimeoutError' || err?.name === 'AbortError' || /timeout|aborted/i.test(String(err?.message || ''));
-      if (isTimeoutOrAbort && attempt < 2) {
-        await new Promise(r => setTimeout(r, 350));
-        continue;
+    } else {
+      for (const [k, v] of Object.entries(sanitized)) {
+        if (k === 'id' || v === undefined) continue;
+        fields[k] = toFirestoreValue(v);
       }
-      console.warn(`Firestore REST sync notice for ${docId} (${isTimeoutOrAbort ? 'timeout after retry' : (err?.message || err)})`);
-      return false;
     }
+
+    const maskParams = useMask
+      ? fieldPaths.filter(fp => fp && fp !== 'id').map(fp => `updateMask.fieldPaths=${encodeURIComponent(fp)}`)
+      : [];
+    // Never let a masked PATCH create an empty stub document in Firestore
+    if (useMask) maskParams.push('currentDocument.exists=true');
+    const url = baseUrl + (maskParams.length ? '?' + maskParams.join('&') : '');
+    const bodyStr = JSON.stringify({ fields });
+    const timeoutMs = useMask ? 8000 : 12000;
+
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        const resp = await fetch(url, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${bearerToken}`
+          },
+          body: bodyStr,
+          signal: AbortSignal.timeout(timeoutMs)
+        });
+        if (resp.ok) return { ok: true, missingDoc: false };
+        if ((resp.status === 429 || resp.status >= 500) && attempt < 2) {
+          await new Promise(r => setTimeout(r, 350));
+          continue;
+        }
+        const errText = await resp.text().catch(() => '');
+        const isMissingDoc = useMask && (
+          resp.status === 404 ||
+          (resp.status === 400 && /NOT_FOUND|FAILED_PRECONDITION|No document to update|currentDocument/i.test(errText))
+        );
+        if (isMissingDoc) {
+          return { ok: false, missingDoc: true };
+        }
+        console.warn(`Firestore REST PATCH notice (${resp.status}) for ${docId}:`, errText.slice(0, 300));
+        return { ok: false, missingDoc: false };
+      } catch (err) {
+        const isTimeoutOrAbort = err?.name === 'TimeoutError' || err?.name === 'AbortError' || /timeout|aborted/i.test(String(err?.message || ''));
+        if (isTimeoutOrAbort && attempt < 2) {
+          await new Promise(r => setTimeout(r, 350));
+          continue;
+        }
+        console.warn(`Firestore REST sync notice for ${docId} (${isTimeoutOrAbort ? 'timeout after retry' : (err?.message || err)})`);
+        return { ok: false, missingDoc: false };
+      }
+    }
+    return { ok: false, missingDoc: false };
+  };
+
+  const useMask = Array.isArray(fieldPaths) && fieldPaths.length > 0;
+  const result = await sendPatch(useMask);
+  if (result.ok) return true;
+  if (useMask && result.missingDoc) {
+    // Document does not exist in Firestore yet — safely write the full complete document instead of a stub
+    const fullResult = await sendPatch(false);
+    return fullResult.ok;
   }
   return false;
 }
@@ -1325,9 +1382,12 @@ app.post('/api/admin/services/:id/approve', async (req, res) => {
     }
 
     if (serviceSnapshot && typeof serviceSnapshot === 'object') {
-      services[idx] = sanitizeServiceObject({ ...services[idx], ...serviceSnapshot, id: String(id) });
+      services[idx] = sanitizeServiceObject(mergeServicePreservingCoreFields(services[idx], serviceSnapshot, String(id)));
     } else {
       services[idx] = sanitizeServiceObject(services[idx]);
+    }
+    if (!isCompleteServiceRecord(services[idx])) {
+      return res.status(400).json({ success: false, error: 'Service details (name and type) are incomplete. Please re-submit this listing before approving.' });
     }
     services[idx].status = 'Approved';
     services[idx].approvedAt = new Date().toISOString();
@@ -1390,9 +1450,12 @@ app.post('/api/admin/services/:id/reject', async (req, res) => {
     }
 
     if (serviceSnapshot && typeof serviceSnapshot === 'object') {
-      services[idx] = sanitizeServiceObject({ ...services[idx], ...serviceSnapshot, id: String(id) });
+      services[idx] = sanitizeServiceObject(mergeServicePreservingCoreFields(services[idx], serviceSnapshot, String(id)));
     } else {
       services[idx] = sanitizeServiceObject(services[idx]);
+    }
+    if (!isCompleteServiceRecord(services[idx])) {
+      return res.status(400).json({ success: false, error: 'Service details (name and type) are incomplete.' });
     }
     services[idx].status = status;
     if (status === 'Suspended') {

@@ -10947,8 +10947,14 @@ Last Updated: April 2026 | Version 2.0 | TripBnA Platform Policies
     }
     window.isAutoSeededDemoService = isAutoSeededDemoService;
 
+    function isCompleteServiceRecord(s) {
+      return Boolean(s && typeof s === 'object' && String(s.name || '').trim() && String(s.type || '').trim());
+    }
+    window.isCompleteServiceRecord = isCompleteServiceRecord;
+
     function isAdminApprovedService(s) {
       if (!s || typeof s !== 'object') return false;
+      if (!isCompleteServiceRecord(s)) return false;
       if (isAutoSeededDemoService(s)) return false;
       return String(s.status || '').trim().toLowerCase() === 'approved';
     }
@@ -11049,32 +11055,37 @@ Last Updated: April 2026 | Version 2.0 | TripBnA Platform Policies
         return { ok: false, status: 0, error: 'Missing service data' };
       }
       const safeDoc = buildSafeServiceSnapshot({ ...payloadObj, id: String(docId) }) || {};
-      const useMask = Array.isArray(fieldPaths) && fieldPaths.length > 0;
-      const fields = {};
-      if (useMask) {
-        for (const fp of fieldPaths) {
-          if (!fp || fp === 'id') continue;
-          if (Object.prototype.hasOwnProperty.call(safeDoc, fp) && safeDoc[fp] !== undefined) {
-            fields[fp] = toFirestoreRestValueClient(safeDoc[fp]);
-          } else {
-            fields[fp] = { nullValue: null };
-          }
-        }
-      } else {
-        for (const [k, v] of Object.entries(safeDoc)) {
-          if (k === 'id' || v === undefined) continue;
-          fields[k] = toFirestoreRestValueClient(v);
-        }
+      if (!isCompleteServiceRecord(safeDoc)) {
+        return { ok: false, status: 400, error: 'Incomplete service details (name and type required)' };
       }
 
       const baseUrl = `https://firestore.googleapis.com/v1/projects/tripbna/databases/(default)/documents/services/${encodeURIComponent(String(docId))}`;
-      const maskQuery = useMask
-        ? '?' + fieldPaths.filter(fp => fp && fp !== 'id').map(fp => `updateMask.fieldPaths=${encodeURIComponent(fp)}`).join('&')
-        : '';
-      const url = baseUrl + maskQuery;
-      const bodyStr = JSON.stringify({ fields });
 
-      const attempt = async (forceRefresh) => {
+      const runPatch = async (useMask, forceRefresh) => {
+        const fields = {};
+        if (useMask) {
+          for (const fp of fieldPaths) {
+            if (!fp || fp === 'id') continue;
+            if (Object.prototype.hasOwnProperty.call(safeDoc, fp) && safeDoc[fp] !== undefined) {
+              fields[fp] = toFirestoreRestValueClient(safeDoc[fp]);
+            } else {
+              fields[fp] = { nullValue: null };
+            }
+          }
+        } else {
+          for (const [k, v] of Object.entries(safeDoc)) {
+            if (k === 'id' || v === undefined) continue;
+            fields[k] = toFirestoreRestValueClient(v);
+          }
+        }
+        const maskParams = useMask
+          ? fieldPaths.filter(fp => fp && fp !== 'id').map(fp => `updateMask.fieldPaths=${encodeURIComponent(fp)}`)
+          : [];
+        // Never allow a masked PATCH to create an empty stub document in Firestore
+        if (useMask) maskParams.push('currentDocument.exists=true');
+        const url = baseUrl + (maskParams.length ? '?' + maskParams.join('&') : '');
+        const bodyStr = JSON.stringify({ fields });
+
         const headers = { 'Content-Type': 'application/json' };
         if (typeof getAuthBearerToken === 'function') {
           const tok = await getAuthBearerToken(forceRefresh);
@@ -11082,19 +11093,36 @@ Last Updated: April 2026 | Version 2.0 | TripBnA Platform Policies
         }
         const fetchOpts = { method: 'PATCH', headers, body: bodyStr };
         if (typeof AbortSignal !== 'undefined' && AbortSignal.timeout) {
-          fetchOpts.signal = AbortSignal.timeout(10000);
+          fetchOpts.signal = AbortSignal.timeout(useMask ? 10000 : 12000);
         }
         return fetch(url, fetchOpts);
       };
 
+      const useMask = Array.isArray(fieldPaths) && fieldPaths.length > 0;
       try {
-        let resp = await attempt(false);
+        let resp = await runPatch(useMask, false);
         if (resp.status === 401 || resp.status === 403) {
-          resp = await attempt(true);
+          resp = await runPatch(useMask, true);
         }
         if (resp.ok) return { ok: true, status: resp.status, error: '' };
         const errJson = await resp.json().catch(() => null);
         const errMsg = errJson?.error?.message || `Firestore HTTP ${resp.status}`;
+        const isMissingDoc = useMask && (
+          resp.status === 404 ||
+          (resp.status === 400 && /NOT_FOUND|FAILED_PRECONDITION|No document to update|currentDocument/i.test(errMsg))
+        );
+        if (isMissingDoc) {
+          // Document not in Firestore yet — safely write the full complete document instead of a stub
+          let fullResp = await runPatch(false, false);
+          if (fullResp.status === 401 || fullResp.status === 403) {
+            fullResp = await runPatch(false, true);
+          }
+          if (fullResp.ok) return { ok: true, status: fullResp.status, error: '' };
+          const fullErrJson = await fullResp.json().catch(() => null);
+          const fullErrMsg = fullErrJson?.error?.message || `Firestore HTTP ${fullResp.status}`;
+          console.warn('Direct Firestore REST full-write notice:', fullResp.status, fullErrMsg);
+          return { ok: false, status: fullResp.status, error: fullErrMsg };
+        }
         console.warn('Direct Firestore REST write notice:', resp.status, errMsg);
         return { ok: false, status: resp.status, error: errMsg };
       } catch (err) {
@@ -11110,12 +11138,77 @@ Last Updated: April 2026 | Version 2.0 | TripBnA Platform Policies
     window.services = services;
     window._backendServicesCache = window._backendServicesCache || initialCachedApproved.slice();
     window._deletedServiceIds = window._deletedServiceIds || new Set();
+    window._recentlyApprovedMap = window._recentlyApprovedMap || new Map();
 
     function getServiceTimestampMs(val) {
       if (!val) return 0;
       if (typeof val === 'object' && val.seconds) return Number(val.seconds) * 1000;
       const ms = new Date(val).getTime();
       return Number.isFinite(ms) ? ms : 0;
+    }
+
+    function markServiceRecentlyApproved(id, approvedAtIso) {
+      if (!id) return;
+      const ms = getServiceTimestampMs(approvedAtIso) || Date.now();
+      if (!(window._recentlyApprovedMap instanceof Map)) window._recentlyApprovedMap = new Map();
+      window._recentlyApprovedMap.set(String(id), { approvedAtMs: ms, expiresAtMs: Date.now() + 120000 });
+    }
+    window.markServiceRecentlyApproved = markServiceRecentlyApproved;
+
+    function getRecentApprovalEntry(id) {
+      if (!id || !(window._recentlyApprovedMap instanceof Map)) return null;
+      const entry = window._recentlyApprovedMap.get(String(id));
+      if (!entry) return null;
+      if (Date.now() > entry.expiresAtMs) {
+        window._recentlyApprovedMap.delete(String(id));
+        return null;
+      }
+      return entry;
+    }
+
+    function mergeServicePreservingCoreFields(older, newer, idStr) {
+      const merged = { ...(older || {}), ...(newer || {}), id: String(idStr) };
+      const textCoreFields = ['name', 'type', 'place', 'providerId', 'providerEmail', 'phone'];
+      for (const field of textCoreFields) {
+        const newVal = newer && newer[field];
+        const oldVal = older && older[field];
+        if ((!newVal || !String(newVal).trim()) && oldVal && String(oldVal).trim()) {
+          merged[field] = oldVal;
+        }
+      }
+      if ((merged.price === undefined || merged.price === null || merged.price === '') &&
+          older && older.price !== undefined && older.price !== null && older.price !== '') {
+        merged.price = older.price;
+      }
+      for (const arrField of ['images', 'videos']) {
+        const newArr = Array.isArray(newer?.[arrField]) ? newer[arrField].filter(Boolean) : [];
+        const oldArr = Array.isArray(older?.[arrField]) ? older[arrField].filter(Boolean) : [];
+        if (newArr.length === 0 && oldArr.length > 0) {
+          merged[arrField] = oldArr;
+        }
+      }
+      // Protect freshly approved services from stale Pending overwrites
+      const oldStatus = String(older?.status || '').trim().toLowerCase();
+      const newStatus = String(newer?.status || '').trim().toLowerCase();
+      const recent = getRecentApprovalEntry(idStr);
+      const oldApprovedMs = getServiceTimestampMs(older?.approvedAt || older?.updatedAt);
+      const newTimeMs = getServiceTimestampMs(newer?.updatedAt || newer?.approvedAt || newer?.createdAt);
+      const shouldKeepOldApproval = (
+        oldStatus === 'approved' &&
+        newStatus !== 'approved' &&
+        (
+          (recent && newTimeMs <= recent.approvedAtMs + 60000) ||
+          (oldApprovedMs > 0 && newTimeMs > 0 && oldApprovedMs > newTimeMs)
+        )
+      );
+      if (shouldKeepOldApproval) {
+        merged.status = 'Approved';
+        merged.approvedAt = older.approvedAt || merged.approvedAt;
+        merged.approvedBy = older.approvedBy || merged.approvedBy;
+        merged.createdByAdminExplicitly = true;
+        delete merged.rejectionReason;
+      }
+      return merged;
     }
 
     function rememberBackendService(svc) {
@@ -11125,10 +11218,27 @@ Last Updated: April 2026 | Version 2.0 | TripBnA Platform Policies
       const list = Array.isArray(window._backendServicesCache) ? window._backendServicesCache : [];
       const idx = list.findIndex(x => String(x.id) === idStr);
       const cleanCopy = buildSafeServiceSnapshot({ ...svc, id: idStr }) || { ...svc, id: idStr };
-      if (idx !== -1) list[idx] = { ...list[idx], ...cleanCopy };
-      else list.unshift(cleanCopy);
+      if (idx === -1) {
+        if (!isCompleteServiceRecord(cleanCopy)) return;
+        list.unshift(cleanCopy);
+      } else {
+        const existing = list[idx];
+        const tOld = getServiceTimestampMs(existing.updatedAt || existing.approvedAt || existing.createdAt);
+        const tNew = getServiceTimestampMs(cleanCopy.updatedAt || cleanCopy.approvedAt || cleanCopy.createdAt);
+        const recent = getRecentApprovalEntry(idStr);
+        const existingIsApproved = String(existing.status || '').trim().toLowerCase() === 'approved';
+        const incomingIsApproved = String(cleanCopy.status || '').trim().toLowerCase() === 'approved';
+        if (existingIsApproved && !incomingIsApproved && recent && tNew <= recent.approvedAtMs + 60000) {
+          list[idx] = mergeServicePreservingCoreFields(cleanCopy, existing, idStr);
+        } else if (tOld > tNew && tNew > 0) {
+          list[idx] = mergeServicePreservingCoreFields(cleanCopy, existing, idStr);
+        } else {
+          list[idx] = mergeServicePreservingCoreFields(existing, cleanCopy, idStr);
+        }
+      }
       window._backendServicesCache = list;
-      if (isAdminApprovedService(cleanCopy)) {
+      const savedEntry = list[idx === -1 ? 0 : idx];
+      if (isAdminApprovedService(savedEntry)) {
         persistApprovedServicesToLocalCache(mergeServicesLists(window.services || [], list));
       }
     }
@@ -11138,6 +11248,7 @@ Last Updated: April 2026 | Version 2.0 | TripBnA Platform Policies
       if (!id) return;
       const idStr = String(id);
       window._deletedServiceIds.add(idStr);
+      if (window._recentlyApprovedMap instanceof Map) window._recentlyApprovedMap.delete(idStr);
       if (Array.isArray(window._backendServicesCache)) {
         window._backendServicesCache = window._backendServicesCache.filter(x => String(x.id) !== idStr);
       }
@@ -11149,30 +11260,34 @@ Last Updated: April 2026 | Version 2.0 | TripBnA Platform Policies
       const map = new Map();
       const deletedSet = window._deletedServiceIds || new Set();
 
-      (Array.isArray(primaryList) ? primaryList : []).forEach(s => {
-        if (!s || !s.id || isAutoSeededDemoService(s)) return;
-        const idStr = String(s.id);
-        if (deletedSet.has(idStr)) return;
-        map.set(idStr, { ...s, id: idStr });
-      });
-
-      (Array.isArray(secondaryList) ? secondaryList : []).forEach(s => {
+      const mergeIntoMap = (s) => {
         if (!s || !s.id || isAutoSeededDemoService(s)) return;
         const idStr = String(s.id);
         if (deletedSet.has(idStr)) return;
         const existing = map.get(idStr);
         if (!existing) {
+          if (!isCompleteServiceRecord(s)) return;
           map.set(idStr, { ...s, id: idStr });
         } else {
           const tExist = getServiceTimestampMs(existing.updatedAt || existing.approvedAt || existing.createdAt);
           const tExtra = getServiceTimestampMs(s.updatedAt || s.approvedAt || s.createdAt);
-          if (tExtra > tExist) {
-            map.set(idStr, { ...existing, ...s, id: idStr });
+          const existIsApproved = String(existing.status || '').trim().toLowerCase() === 'approved';
+          const extraIsApproved = String(s.status || '').trim().toLowerCase() === 'approved';
+          const recent = getRecentApprovalEntry(idStr);
+          if (recent && extraIsApproved && !existIsApproved && tExist <= recent.approvedAtMs + 60000) {
+            map.set(idStr, mergeServicePreservingCoreFields(existing, s, idStr));
+          } else if (recent && existIsApproved && !extraIsApproved && tExtra <= recent.approvedAtMs + 60000) {
+            map.set(idStr, mergeServicePreservingCoreFields(s, existing, idStr));
+          } else if (tExtra > tExist) {
+            map.set(idStr, mergeServicePreservingCoreFields(existing, s, idStr));
           } else {
-            map.set(idStr, { ...s, ...existing, id: idStr });
+            map.set(idStr, mergeServicePreservingCoreFields(s, existing, idStr));
           }
         }
-      });
+      };
+
+      (Array.isArray(primaryList) ? primaryList : []).forEach(mergeIntoMap);
+      (Array.isArray(secondaryList) ? secondaryList : []).forEach(mergeIntoMap);
 
       return Array.from(map.values());
     }
@@ -13286,7 +13401,11 @@ Last Updated: April 2026 | Version 2.0 | TripBnA Platform Policies
       }
 
       const svc = (window.services || services || []).find(s => String(s.id) === String(id));
-      const svcSnapshot = svc ? buildSafeServiceSnapshot(svc) : null;
+      if (!svc || !isCompleteServiceRecord(svc)) {
+        showToast("⚠️ This listing is missing required details (name or type). Please re-submit it before approving.");
+        return;
+      }
+      const svcSnapshot = buildSafeServiceSnapshot(svc);
       const nowIso = new Date().toISOString();
       const approvePatch = {
         status: "Approved",
@@ -13326,6 +13445,19 @@ Last Updated: April 2026 | Version 2.0 | TripBnA Platform Policies
 
       await Promise.allSettled([fsPromise, apiPromise]);
 
+      if (!firestoreOk && !backendOk && typeof saveServiceToFirestoreRestClient === 'function') {
+        const restRes = await saveServiceToFirestoreRestClient(
+          String(id),
+          { ...(svcSnapshot || {}), ...approvePatch, rejectionReason: null },
+          ['status', 'approvedAt', 'updatedAt', 'approvedBy', 'createdByAdminExplicitly', 'rejectionReason']
+        );
+        if (restRes && restRes.ok) {
+          firestoreOk = true;
+        } else if (restRes && restRes.status === 401) {
+          authExpired = true;
+        }
+      }
+
       if (!firestoreOk && !backendOk) {
         showToast(authExpired ? "🔒 Session expired. Please sign in again and retry." : "❌ Could not approve service. Please sign in again and retry.");
         if (authExpired && typeof openModal === 'function') openModal('loginModal');
@@ -13335,6 +13467,7 @@ Last Updated: April 2026 | Version 2.0 | TripBnA Platform Policies
       if (svc) {
         Object.assign(svc, approvePatch);
         delete svc.rejectionReason;
+        if (typeof markServiceRecentlyApproved === 'function') markServiceRecentlyApproved(id, nowIso);
         if (typeof rememberBackendService === 'function') rememberBackendService(svc);
       }
 
@@ -13395,6 +13528,7 @@ Last Updated: April 2026 | Version 2.0 | TripBnA Platform Policies
         return;
       }
       if (svc) {
+        if (window._recentlyApprovedMap instanceof Map) window._recentlyApprovedMap.delete(String(id));
         svc.status = "Needs Revision";
         svc.rejectionReason = reason;
         svc.updatedAt = nowIso;
@@ -14930,7 +15064,7 @@ Last Updated: April 2026 | Version 2.0 | TripBnA Platform Policies
             if (!snapshot.empty) {
               snapshot.forEach(docSnap => {
                 const item = { ...docSnap.data(), id: docSnap.id };
-                if (!isAutoSeededDemoService(item)) {
+                if (!isAutoSeededDemoService(item) && isCompleteServiceRecord(item)) {
                   cloudList.push(item);
                 }
               });
@@ -18698,7 +18832,7 @@ Last Updated: April 2026 | Version 2.0 | TripBnA Platform Policies
     window.syncAdminDashboardData = syncAdminDashboardData;
 
     function getRealAdminServices() {
-      return (window.services || []).filter(s => !isAutoSeededDemoService(s));
+      return (window.services || []).filter(s => !isAutoSeededDemoService(s) && isCompleteServiceRecord(s));
     }
 
     function getAdminTypePillHtml(type) {
@@ -19943,7 +20077,11 @@ Last Updated: April 2026 | Version 2.0 | TripBnA Platform Policies
       }
 
       const svc = (window.services || services || []).find(s => String(s.id) === String(id));
-      const svcSnapshot = svc ? buildSafeServiceSnapshot(svc) : null;
+      if (!svc || !isCompleteServiceRecord(svc)) {
+        showToast("⚠️ This listing is missing required details (name or type). Please re-submit it before approving.");
+        return;
+      }
+      const svcSnapshot = buildSafeServiceSnapshot(svc);
       const nowIso = new Date().toISOString();
       const approvePatch = {
         status: "Approved",
@@ -20005,6 +20143,7 @@ Last Updated: April 2026 | Version 2.0 | TripBnA Platform Policies
       if (svc) {
         Object.assign(svc, approvePatch);
         delete svc.rejectionReason;
+        if (typeof markServiceRecentlyApproved === 'function') markServiceRecentlyApproved(id, nowIso);
         if (typeof rememberBackendService === 'function') rememberBackendService(svc);
       }
 
@@ -20274,6 +20413,7 @@ Last Updated: April 2026 | Version 2.0 | TripBnA Platform Policies
       }
 
       if (svc) {
+        if (window._recentlyApprovedMap instanceof Map) window._recentlyApprovedMap.delete(String(id));
         Object.assign(svc, rejectPatch);
         if (typeof rememberBackendService === 'function') rememberBackendService(svc);
       }
@@ -20357,6 +20497,7 @@ Last Updated: April 2026 | Version 2.0 | TripBnA Platform Policies
       }
 
       if (svc) {
+        if (window._recentlyApprovedMap instanceof Map) window._recentlyApprovedMap.delete(String(id));
         Object.assign(svc, suspendPatch);
         if (typeof rememberBackendService === 'function') rememberBackendService(svc);
       }
