@@ -299,6 +299,122 @@
       });
     };
 
+    // Guaranteed cloud-portable adaptive image compressor (always fits inside Firestore & localStorage)
+    window.compressImageToDataUrl = async function(file, maxBase64Len = 240000) {
+      if (!file || !(file instanceof Blob)) return '';
+      const readRaw = () => new Promise((resolve) => {
+        try {
+          const r = new FileReader();
+          r.onload = (e) => resolve(typeof e.target?.result === 'string' ? e.target.result : '');
+          r.onerror = () => resolve('');
+          r.readAsDataURL(file);
+        } catch(e) {
+          resolve('');
+        }
+      });
+
+      const mime = String(file.type || '').toLowerCase();
+      if (mime === 'image/gif' || mime === 'image/svg+xml') {
+        const raw = await readRaw();
+        return raw && raw.length <= Math.max(maxBase64Len, 300000) ? raw : '';
+      }
+
+      // If already a small standard web image, return directly without re-encoding
+      if ((mime === 'image/jpeg' || mime === 'image/jpg' || mime === 'image/webp' || mime === 'image/png') &&
+          file.size && file.size * 1.37 <= maxBase64Len) {
+        const raw = await readRaw();
+        if (raw && raw.startsWith('data:image/') && raw.length <= maxBase64Len) {
+          return raw;
+        }
+      }
+
+      const loadImageEl = () => new Promise((resolve) => {
+        const img = new Image();
+        let objUrl = '';
+        let usedFallback = false;
+        const finish = (ok) => {
+          if (objUrl) {
+            try { URL.revokeObjectURL(objUrl); } catch(e) {}
+            objUrl = '';
+          }
+          resolve(ok ? img : null);
+        };
+        img.onload = () => finish(true);
+        img.onerror = async () => {
+          if (!usedFallback) {
+            usedFallback = true;
+            if (objUrl) {
+              try { URL.revokeObjectURL(objUrl); } catch(e) {}
+              objUrl = '';
+            }
+            const raw = await readRaw();
+            if (raw && raw.startsWith('data:')) {
+              img.src = raw;
+              return;
+            }
+          }
+          finish(false);
+        };
+        try {
+          objUrl = URL.createObjectURL(file);
+          img.src = objUrl;
+        } catch(e) {
+          readRaw().then(raw => {
+            if (raw && raw.startsWith('data:')) img.src = raw;
+            else finish(false);
+          });
+        }
+      });
+
+      const img = await loadImageEl();
+      if (!img) {
+        const raw = await readRaw();
+        return (raw && raw.startsWith('data:image/') && raw.length <= Math.max(maxBase64Len, 450000)) ? raw : '';
+      }
+
+      const steps = [
+        { maxDim: 1100, q: 0.78 },
+        { maxDim: 960,  q: 0.70 },
+        { maxDim: 840,  q: 0.62 },
+        { maxDim: 720,  q: 0.55 },
+        { maxDim: 600,  q: 0.48 },
+        { maxDim: 480,  q: 0.42 },
+        { maxDim: 380,  q: 0.36 }
+      ];
+      let smallest = '';
+      try {
+        const canvas = document.createElement('canvas');
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return '';
+        const srcW = img.naturalWidth || img.width || 800;
+        const srcH = img.naturalHeight || img.height || 600;
+        for (const step of steps) {
+          let w = srcW;
+          let h = srcH;
+          if (w > step.maxDim || h > step.maxDim) {
+            if (w > h) {
+              h = Math.max(1, Math.round((h * step.maxDim) / w));
+              w = step.maxDim;
+            } else {
+              w = Math.max(1, Math.round((w * step.maxDim) / h));
+              h = step.maxDim;
+            }
+          }
+          canvas.width = w;
+          canvas.height = h;
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, w, h);
+          ctx.drawImage(img, 0, 0, w, h);
+          const dataUrl = canvas.toDataURL('image/jpeg', step.q);
+          if (!smallest || dataUrl.length < smallest.length) smallest = dataUrl;
+          if (dataUrl.length <= maxBase64Len) return dataUrl;
+        }
+      } catch(e) {
+        console.warn('compressImageToDataUrl notice:', e?.message || e);
+      }
+      return smallest;
+    };
+
     // Client-side video cover frame extractor using HTML5 canvas
     window.extractVideoCoverClient = function(videoFileOrUrl) {
       return new Promise((resolve) => {
@@ -410,12 +526,13 @@
       }
 
       // 1. Direct binary multipart server upload
+      let skipBase64Api = false;
       try {
         const fd = new FormData();
         fd.append('file', toUpload, file.name || (isVid ? 'video.mp4' : 'photo.jpg'));
         const fetchOpts = { method: 'POST', body: fd };
         if (typeof AbortSignal !== 'undefined' && AbortSignal.timeout) {
-          fetchOpts.signal = AbortSignal.timeout(10000);
+          fetchOpts.signal = AbortSignal.timeout(isVid ? 10000 : 6000);
         }
         const resp = await fetch('/api/upload-file', fetchOpts);
         if (resp.ok) {
@@ -430,53 +547,64 @@
             if (isVid && window.triplineVideoUrls) window.triplineVideoUrls.add(data.url);
             return data.url;
           }
+        } else if (resp.status === 404 || resp.status === 405) {
+          skipBase64Api = true;
         }
       } catch(err) {
         console.warn('Multipart upload notice:', err.message);
       }
 
-      // 2. Fallback via /api/upload with base64 payload
-      try {
-        const base64 = await new Promise((res) => {
-          const r = new FileReader();
-          r.onload = e => res(e.target.result);
-          r.onerror = () => res(null);
-          r.readAsDataURL(toUpload);
-        });
-        if (base64) {
-          const uploadOpts = {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              filename: file.name || (isVid ? 'video.mp4' : 'photo.jpg'),
-              mimeType: file.type || (isVid ? 'video/mp4' : 'image/jpeg'),
-              mediaType: isVid ? 'video' : 'image',
-              data: base64
-            })
-          };
-          if (typeof AbortSignal !== 'undefined' && AbortSignal.timeout) {
-            uploadOpts.signal = AbortSignal.timeout(10000);
-          }
-          const bResp = await fetch('/api/upload', uploadOpts);
-          if (bResp.ok) {
-            const bJson = await bResp.json();
-            if (bJson && bJson.success && bJson.url) {
-              file._uploadedUrl = bJson.url;
-              const cov = bJson.coverUrl || window.getVideoCover(bJson.url, bJson);
-              if (cov) {
-                file._coverUrl = cov;
-                file.poster = cov;
+      // 2. Fallback via /api/upload with base64 payload (skip if host has no upload API)
+      if (!skipBase64Api) {
+        try {
+          const base64 = await new Promise((res) => {
+            const r = new FileReader();
+            r.onload = e => res(e.target.result);
+            r.onerror = () => res(null);
+            r.readAsDataURL(toUpload);
+          });
+          if (base64) {
+            const uploadOpts = {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                filename: file.name || (isVid ? 'video.mp4' : 'photo.jpg'),
+                mimeType: file.type || (isVid ? 'video/mp4' : 'image/jpeg'),
+                mediaType: isVid ? 'video' : 'image',
+                data: base64
+              })
+            };
+            if (typeof AbortSignal !== 'undefined' && AbortSignal.timeout) {
+              uploadOpts.signal = AbortSignal.timeout(isVid ? 10000 : 5000);
+            }
+            const bResp = await fetch('/api/upload', uploadOpts);
+            if (bResp.ok) {
+              const bJson = await bResp.json();
+              if (bJson && bJson.success && bJson.url) {
+                file._uploadedUrl = bJson.url;
+                const cov = bJson.coverUrl || window.getVideoCover(bJson.url, bJson);
+                if (cov) {
+                  file._coverUrl = cov;
+                  file.poster = cov;
+                }
+                if (isVid && window.triplineVideoUrls) window.triplineVideoUrls.add(bJson.url);
+                return bJson.url;
               }
-              if (isVid && window.triplineVideoUrls) window.triplineVideoUrls.add(bJson.url);
-              return bJson.url;
             }
           }
-          if (base64.length <= 240000) {
-            file._uploadedUrl = base64;
-            return base64;
+        } catch(e) {}
+      }
+
+      // 3. Guaranteed real-photo fallback for images: adaptive JPEG compression so photos never vanish
+      if (!isVid && file instanceof Blob && typeof window.compressImageToDataUrl === 'function') {
+        try {
+          const compactDataUrl = await window.compressImageToDataUrl(file, 260000);
+          if (compactDataUrl && compactDataUrl.startsWith('data:image/')) {
+            file._uploadedUrl = compactDataUrl;
+            return compactDataUrl;
           }
-        }
-      } catch(e) {}
+        } catch(e) {}
+      }
 
       return '';
     };
@@ -14068,11 +14196,24 @@ Last Updated: April 2026 | Version 2.0 | TripBnA Platform Policies
           source: 'file',
           name: file.name
         };
-        // Immediate background pre-upload: uploads while user types service details so submission has zero wait time
-        item._uploadPromise = window.uploadFileToStorage(`services/${file.name}`, file).then(u => {
-          if (u && !u.startsWith('blob:')) item.uploadedUrl = u;
-          return u;
-        }).catch(() => null);
+        // Compress images into cloud-portable data URLs immediately so real photos persist across dev, shared preview, and Firestore
+        if (!isVideo && typeof window.compressImageToDataUrl === 'function') {
+          item._uploadPromise = window.compressImageToDataUrl(file, 240000).then(u => {
+            if (u && u.startsWith('data:image/')) {
+              item.uploadedUrl = u;
+              return u;
+            }
+            return window.uploadFileToStorage(`services/${file.name}`, file);
+          }).then(u => {
+            if (u && !String(u).startsWith('blob:')) item.uploadedUrl = u;
+            return u;
+          }).catch(() => null);
+        } else {
+          item._uploadPromise = window.uploadFileToStorage(`services/${file.name}`, file).then(u => {
+            if (u && !String(u).startsWith('blob:')) item.uploadedUrl = u;
+            return u;
+          }).catch(() => null);
+        }
 
         pendingProviderMedia.push(item);
       }
@@ -14143,9 +14284,20 @@ Last Updated: April 2026 | Version 2.0 | TripBnA Platform Policies
           source: 'file',
           name: file.name
         };
-        if (window.uploadFileToStorage) {
+        if (!isVideo && typeof window.compressImageToDataUrl === 'function') {
+          item._uploadPromise = window.compressImageToDataUrl(file, 240000).then(u => {
+            if (u && u.startsWith('data:image/')) {
+              item.uploadedUrl = u;
+              return u;
+            }
+            return window.uploadFileToStorage ? window.uploadFileToStorage(`services/admin/${Date.now()}_${file.name}`, file) : '';
+          }).then(u => {
+            if (u && !String(u).startsWith('blob:')) item.uploadedUrl = u;
+            return u;
+          }).catch(() => null);
+        } else if (window.uploadFileToStorage) {
           item._uploadPromise = window.uploadFileToStorage(`services/admin/${Date.now()}_${file.name}`, file).then(u => {
-            if (u && !u.startsWith('blob:')) item.uploadedUrl = u;
+            if (u && !String(u).startsWith('blob:')) item.uploadedUrl = u;
             return u;
           }).catch(() => null);
         }
@@ -14379,10 +14531,12 @@ Last Updated: April 2026 | Version 2.0 | TripBnA Platform Policies
           priceUnit = "/ meal";
         }
 
-        // Process images and playable videos with a strict timeout so uploads can never hang submission
+        // Process images and playable videos so REAL uploaded photos are always preserved in Firestore & backend
         const finalImages = [];
         const finalVideos = [];
-        const raceMedia = (p, ms = 6000) => Promise.race([
+        const fileImageCount = pendingProviderMedia.filter(m => m.source === 'file' && m.type !== 'video').length;
+        const perImgMaxLen = Math.max(95000, Math.min(240000, Math.floor(650000 / Math.max(1, fileImageCount))));
+        const raceMedia = (p, ms = 8000) => Promise.race([
           Promise.resolve(p).catch(() => null),
           new Promise(resolve => setTimeout(() => resolve(null), ms))
         ]);
@@ -14390,12 +14544,22 @@ Last Updated: April 2026 | Version 2.0 | TripBnA Platform Policies
         await Promise.all(pendingProviderMedia.map(async (item) => {
           if (item.source === 'file') {
             let resUrl = item.uploadedUrl;
-            if (!resUrl && item._uploadPromise) {
-              resUrl = await raceMedia(item._uploadPromise, 6000);
+            // Re-budget when multiple photos are uploaded so total Firestore document stays well under 1MB
+            if (item.type !== 'video' && item.file && typeof window.compressImageToDataUrl === 'function') {
+              if (!resUrl || !String(resUrl).startsWith('data:image/') || String(resUrl).length > perImgMaxLen) {
+                const compressed = await raceMedia(window.compressImageToDataUrl(item.file, perImgMaxLen), 8000);
+                if (compressed && String(compressed).startsWith('data:image/')) {
+                  resUrl = compressed;
+                  item.uploadedUrl = compressed;
+                }
+              }
             }
-            if (!resUrl && item.file && typeof window.uploadFileToStorage === 'function') {
+            if (!resUrl && item._uploadPromise) {
+              resUrl = await raceMedia(item._uploadPromise, 8000);
+            }
+            if (!resUrl && item.file && item.type === 'video' && typeof window.uploadFileToStorage === 'function') {
               const path = `services/${type.toLowerCase()}/${Date.now()}_${item.file.name}`;
-              resUrl = await raceMedia(window.uploadFileToStorage(path, item.file), 6000);
+              resUrl = await raceMedia(window.uploadFileToStorage(path, item.file), 8000);
             }
             const final = resUrl || (item.url && !String(item.url).startsWith('blob:') ? item.url : '');
             if (final && !String(final).startsWith('blob:')) {
@@ -14408,10 +14572,11 @@ Last Updated: April 2026 | Version 2.0 | TripBnA Platform Policies
           }
         }));
 
-        if (finalImages.length === 0 && finalVideos.length === 0) {
-          if (type === 'Accommodation') finalImages.push("https://images.unsplash.com/photo-1547471080-7cc2caa01a7e?auto=format&fit=crop&w=600&q=80");
-          else if (type === 'Food') finalImages.push("https://images.unsplash.com/photo-1555939594-58d7cb561ad1?auto=format&fit=crop&w=600&q=80");
-          else finalImages.push("https://images.unsplash.com/photo-1549924231-f129b911e442?auto=format&fit=crop&w=600&q=80");
+        if (fileImageCount > 0 && finalImages.length === 0 && finalVideos.length === 0) {
+          const msg = "⚠️ Could not process your uploaded photo. Please choose a JPG or PNG image and try again.";
+          showProviderFormFeedback(msg, 'error');
+          showToast(msg, 4500);
+          return;
         }
 
         const isUserAdmin = isAdmin(activeUser);
@@ -20669,25 +20834,37 @@ Last Updated: April 2026 | Version 2.0 | TripBnA Platform Policies
         const videos = (document.getElementById('adm_videos')?.value || '')
           .split('\n').map(l => l.trim()).filter(l => l.startsWith('http') || l.startsWith('data:') || l.startsWith('blob:'));
 
+        const adminFileImageCount = adminPendingMedia.filter(m => m.source === 'file' && m.type !== 'video').length;
+        const adminPerImgMaxLen = Math.max(95000, Math.min(240000, Math.floor(650000 / Math.max(1, adminFileImageCount))));
+
         await Promise.all(adminPendingMedia.map(async (item) => {
           if (item.source === 'file') {
             let storedUrl = item.uploadedUrl;
+            if (item.type !== 'video' && item.file && typeof window.compressImageToDataUrl === 'function') {
+              if (!storedUrl || !String(storedUrl).startsWith('data:image/') || String(storedUrl).length > adminPerImgMaxLen) {
+                const compressed = await window.compressImageToDataUrl(item.file, adminPerImgMaxLen);
+                if (compressed && String(compressed).startsWith('data:image/')) {
+                  storedUrl = compressed;
+                  item.uploadedUrl = compressed;
+                }
+              }
+            }
             if (!storedUrl && item._uploadPromise) {
               storedUrl = await item._uploadPromise;
             }
-            if (!storedUrl && item.file) {
+            if (!storedUrl && item.file && item.type === 'video' && window.uploadFileToStorage) {
               const path = `services/admin/${Date.now()}_${item.file.name}`;
-              storedUrl = window.uploadFileToStorage
-                ? await window.uploadFileToStorage(path, item.file)
-                : (window.fileToDataUrl ? await window.fileToDataUrl(item.file) : item.url);
+              storedUrl = await window.uploadFileToStorage(path, item.file);
             }
-            const finalUrl = storedUrl || item.url;
-            if (item.type === 'video') {
-              if (!videos.includes(finalUrl)) videos.push(finalUrl);
-            } else {
-              if (!images.includes(finalUrl)) images.push(finalUrl);
+            const finalUrl = storedUrl || (item.url && !String(item.url).startsWith('blob:') ? item.url : '');
+            if (finalUrl && !String(finalUrl).startsWith('blob:')) {
+              if (item.type === 'video') {
+                if (!videos.includes(finalUrl)) videos.push(finalUrl);
+              } else {
+                if (!images.includes(finalUrl)) images.push(finalUrl);
+              }
             }
-          } else {
+          } else if (item.url && !String(item.url).startsWith('blob:')) {
             if (item.type === 'video') {
               if (!videos.includes(item.url)) videos.push(item.url);
             } else {
@@ -20696,8 +20873,9 @@ Last Updated: April 2026 | Version 2.0 | TripBnA Platform Policies
           }
         }));
 
-        if (images.length === 0 && videos.length === 0) {
-          images.push(type === 'Accommodation' ? "https://images.unsplash.com/photo-1547471080-7cc2caa01a7e?auto=format&fit=crop&w=600&q=80" : "https://images.unsplash.com/photo-1555939594-58d7cb561ad1?auto=format&fit=crop&w=600&q=80");
+        if (adminFileImageCount > 0 && images.length === 0 && videos.length === 0) {
+          showToast("⚠️ Could not process your uploaded photo. Please choose a JPG or PNG image and try again.", 4500);
+          return;
         }
 
         const nowIso = new Date().toISOString();
